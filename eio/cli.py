@@ -647,7 +647,7 @@ def build_parser():
 
     s = sub.add_parser("think", help="PO-1max 架构思考：输入→编码器→前额区(拼接/想象/修改/工作记忆)⇄评估器 循环→答案生成器")
     s.add_argument("question")
-    s.add_argument("--run", default="runs/PO-1max", help="用哪个模型（智能体 + 以前的思考记录）")
+    s.add_argument("--run", default=os.path.join("models", "PO-1max"), help="用哪个模型（智能体 + 以前的思考记录）")
     s.add_argument("--store", default=DEF_STORE)
     s.add_argument("--term", help="问题里的关键实体")
     s.add_argument("-t", "--topic")
@@ -657,7 +657,7 @@ def build_parser():
     s.set_defaults(func=cmd_think)
 
     s = sub.add_parser("params", help="模型有多少参数（容量 / 真正练到的）")
-    s.add_argument("--run", default="runs/PO-1max")
+    s.add_argument("--run", default=os.path.join("models", "PO-1max"))
     s.set_defaults(func=cmd_params)
 
     s = sub.add_parser("update", help="检查并更新到 GitHub 上的最新版")
@@ -667,7 +667,7 @@ def build_parser():
 
     s = sub.add_parser("quick", help="一键训练：资料文件夹 → 知识库 → 训练（自动接着上次）→ 测试")
     s.add_argument("--roots", action="append", help="资料文件夹（可多次）；也可以把文件夹直接拖到 E-IO.exe 上")
-    s.add_argument("--out", default="runs/PO-1max")
+    s.add_argument("--out", default=os.path.join("models", "PO-1max"))
     s.add_argument("--generations", type=int, default=20)
     s.add_argument("--gen-epochs", type=int, default=8)
     s.add_argument("--cpu", type=float, default=0.75, help="给训练用多少 CPU（0.1~1）")
@@ -680,7 +680,7 @@ def build_parser():
     s.set_defaults(func=cmd_quick)
 
     s = sub.add_parser("probe", help="严格测试：实体区分 / 逻辑关系 / 数学知识组织 + 回归样本复测（逐环节打分）")
-    s.add_argument("--run", default="runs/PO-1max")
+    s.add_argument("--run", default=os.path.join("models", "PO-1max"))
     s.add_argument("--store", default="eio_data/store.db")
     s.add_argument("--no-web", action="store_true", help="不上网补知识，只用知识库")
     s.set_defaults(func=cmd_probe)

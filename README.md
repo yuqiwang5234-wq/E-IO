@@ -43,6 +43,7 @@
 到 Releases 下载 `E-IO-Windows.zip`（或 `E-IO-Linux.zip`），解压就有：`E-IO.exe`、`E-IO-Studio.exe`、训练好的 `models/PO-1max`、`一键训练.bat`、`更新.bat`。
 
 ### 更简单的训练
+- 一键训练、think、params、probe 默认都用 zip 里的 `models/PO-1max`，接着它练。
 - **把资料文件夹拖到 `E-IO.exe` 上**就开始训练（等于 `E-IO quick --roots 那个文件夹`）。
 - 或双击 `一键训练.bat`，输入文件夹和代数。
 - 一键训练做四件事：本地爬虫把硬盘资料编进知识库（只读新文件和改过的）→ 训练（有旧模型就接着练）→ 显示参数量 → 严格测试 + 回归复测。
