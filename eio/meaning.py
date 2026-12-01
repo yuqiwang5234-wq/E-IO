@@ -50,6 +50,7 @@ class Meaning:
         n = max(1, len(docs))
         self.idf = {t: math.log((n + 1) / (cnt[t] + 1)) + 1 for t in self.vocab}
         self.weight = defaultdict(lambda: 1.0)  # 推理学到的敏感度
+        self.w_ctx = 0.65                       # 语境 vs 褒贬 的比重（推理会自己演化它）
         self.V = self._vectors(docs, dim) if self.vocab else None
         self.pol = self._polarity(docs, cnt)
 
@@ -164,7 +165,7 @@ class Meaning:
         pa, _ = self.polarity(a)
         pb, _ = self.polarity(b)
         agree = 1 - abs(pa - pb) / 2
-        m = 0.65 * ctx + 0.35 * agree
+        m = self.w_ctx * ctx + (1 - self.w_ctx) * agree
         if pa * pb < 0 and abs(pa - pb) > 0.5:  # 褒贬反了：意思几乎相反
             m *= 0.5
         return m

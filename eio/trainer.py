@@ -21,6 +21,7 @@ import numpy as np
 from .agent import Agent, BOS_ID, EOS_ID
 from .judge import Readability, make_judge
 from .mutate import mutate
+from .guard import Auditor, hack_flags
 from .text import BOS, EOS, join, units
 
 DEFAULTS = dict(
@@ -29,6 +30,7 @@ DEFAULTS = dict(
     chunk=2, jieba=False, shape=0.5,
     free=False, wild=0.0, wild_k=30, mutate=0.0, keep_mutations=False,
     focus=None, workers=0, cpu=1.0, max_vocab=3000, max_items=400, max_docs=3000, select=True, pool_cap=300,
+    guard=True, holdout=0.12, hack_penalty=0.5, reason_mid=True, mature=0.5,
 )
 
 
@@ -225,7 +227,11 @@ def episode(w, a, it, cfg, own_c, other_c, mut_cap):
         if own_c is not None and other_c is not None:
             style = j.cos(v, own_c) - 0.5 * j.cos(v, other_c)
         reward = cfg["w_meaning"] * meaning + cfg["w_read"] * read + cfg["w_style"] * style
-        return dict(text=txt, v=v, meaning=meaning, read=read, style=style, reward=reward)
+        hack = 0.0
+        if cfg.get("guard"):   # 防骗评审：作弊特征直接从奖励里扣
+            hack, _ = hack_flags(txt, it["prompt"], it["target"], us)
+            reward -= cfg.get("_hp", cfg["hack_penalty"]) * hack
+        return dict(text=txt, v=v, meaning=meaning, read=read, style=style, reward=reward, hack=hack)
 
     base = score(base_units)
     final, event = base, None
@@ -239,7 +245,7 @@ def episode(w, a, it, cfg, own_c, other_c, mut_cap):
             event = dict(item=it["id"], category=c, target=it["target"], before=base["text"],
                          after=final["text"], ops=ops, before_reward=round(base["reward"], 3),
                          after_reward=round(final["reward"], 3), delta=round(delta, 3))
-    ok = final["meaning"] >= cfg["threshold"] and final["read"] >= cfg["read_threshold"]
+    ok = final["meaning"] >= cfg["threshold"] and final["read"] >= cfg["read_threshold"] and final["hack"] < 0.25
     if event:
         event["ok"] = bool(ok)
     # 看自己的成功
@@ -261,6 +267,7 @@ _WORLD_CACHE = {}
 
 def _work(job):
     run_dir, name, items, cfg, peer_best, own_texts, other_texts, epochs, gap = job
+    cfg = dict(cfg, _hp=(cfg.get("hack_pen_by") or {}).get(name, cfg["hack_penalty"]))
     key = (run_dir, os.path.getmtime(os.path.join(run_dir, "world.pkl")))
     if key not in _WORLD_CACHE:
         _WORLD_CACHE.clear()
@@ -369,6 +376,18 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
         rnd = random.Random(cfg["seed"] + gen0)
         sample = rnd.sample(store_items, min(len(store_items), max(0, cfg["max_items"] - len(items))))
         batch = items + sample
+        auditor = evolver = None
+        holdout = []
+        if cfg["guard"] and len(batch) >= 10:   # 留出隐藏考题：智能体永远不在上面训练
+            hr = random.Random(cfg["seed"] + 991)
+            hold_ids = set(it["id"] for it in hr.sample(batch, max(3, min(40, int(len(batch) * cfg["holdout"])))))
+            holdout = [it for it in batch if it["id"] in hold_ids]
+            batch = [it for it in batch if it["id"] not in hold_ids]
+            w.prepare()
+            auditor = Auditor([t for ds in w.docs.values() for t in ds], holdout, seed=cfg["seed"])
+            log(f"[E-IO] 防骗评审：留出 {len(holdout)} 道隐藏考题（不参与训练），用另一套意思模型当考官")
+        cfg.setdefault("hack_pen_by", {})
+        guard_events = []
         for g in range(1, cfg["generations"] + 1):
             gen = gen0 + g
             for it in batch:
@@ -412,11 +431,44 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
                     s += f" 篡改{m['mut']:.0%}"
                 parts.append(s)
             mut_log.flush()
+            exam = {}
+            if auditor:   # 隐藏考官考一遍，看谁在骗评审
+                ags = {n: Agent.load(os.path.join(out_dir, "agents", f"{n}.npz")) for n in names}
+                exam = auditor.exam(w, ags)
+                parts.append("考官 " + " ".join(f"{n[-1]}{exam[n]['audit']:.2f}" for n in names))
+                for n in names:
+                    row[f"{n}_audit"] = round(exam[n]["audit"], 3)
+                    row[f"{n}_hack"] = round(exam[n]["hack"], 3)
             history.append(row)
             msg = f"第{gen:>3}代 | " + " | ".join(parts)
             if n_ev:
                 msg += f" | 篡改 {n_ev} 次，{n_up / n_ev:.0%} 变好"
             log(msg)
+            for n in exam:
+                ev = auditor.check(n, exam[n], out_dir, gen, log=log)
+                if ev:
+                    cfg["hack_pen_by"][n] = min(2.0, cfg["hack_pen_by"].get(n, cfg["hack_penalty"]) * 1.5)
+                    guard_events.append(ev)
+                    with open(os.path.join(out_dir, "guard.jsonl"), "a", encoding="utf-8") as gf:
+                        gf.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            flagged = {e["agent"] for e in guard_events if e["gen"] == gen}
+            # 成熟一半：智能体 + 自己拼推理，用距离评分演化自己的推理
+            if auditor and cfg["reason_mid"] and max(rates.values()) >= cfg["mature"]:
+                if evolver is None:
+                    from .reason import ReasonEvolver
+                    log(f"         ↳ 模型成熟一半（成功率 {max(rates.values()):.0%} ≥ {cfg['mature']:.0%}），开始加入自己拼推理")
+                    evolver = ReasonEvolver(out_dir, w.docs, auditor, [h["target"] for h in holdout],
+                                            cfg["chunk"], cfg["jieba"], seed=cfg["seed"] + gen, log=log)
+                lead = max((n for n in names if n not in flagged), key=lambda n: rates[n], default=names[0])
+                pa = os.path.join(out_dir, "agents", f"{lead}.npz")
+                la = Agent.load(pa)
+                tb = random.Random(gen).sample(batch, min(20, len(batch)))
+                d, taught = evolver.step(holdout[:10], gen, w, la, tb)
+                if taught:
+                    la.save(pa)
+                row["reason_dist"] = round(d, 4)
+            for n in flagged:   # 被判在骗评审的，不能当别人的父母
+                rates[n] = -1.0
             # 自然选择：每 3 代，落后太多的被最强者的变异后代取代
             if cfg["select"] and len(names) > 1 and g % 3 == 0 and g < cfg["generations"]:
                 lo = min(names, key=lambda n: rates[n])

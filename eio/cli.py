@@ -56,7 +56,8 @@ def _train_kwargs(args):
                 max_len=args.max_len, lr=args.lr, shape=args.shape, free=args.free, wild=args.wild,
                 mutate=args.mutate, keep_mutations=args.keep_mutations, workers=args.workers,
                 cpu=args.cpu, max_vocab=args.max_vocab, max_items=args.max_items,
-                select=not args.no_select)
+                select=not args.no_select, guard=not args.no_guard, reason_mid=not args.no_reason,
+                mature=args.mature)
 
 
 def cmd_train(args):
@@ -140,7 +141,7 @@ def cmd_search(args):
     from .store import Store
     st = Store(args.store)
     SearchBrowser(st, args.topic, engine=args.engine, results=args.results, open_pages=args.open,
-                  delay=args.delay, respect_robots=not args.ignore_robots).run(args.query)
+                  delay=args.delay, respect_robots=not args.ignore_robots, strict=args.strict_robots).run(args.query)
     st.close()
 
 
@@ -178,6 +179,29 @@ def cmd_reason(args):
     for line in concl["rules"]:
         print("  · " + line)
     print(f"  推理记录：{os.path.join(args.run, 'reasoning.jsonl')}；敏感字存在知识库 drift 表，下次推理会更敏感。")
+
+
+def cmd_aspects(args):
+    from .aspects import analyze
+    from .store import Store
+    st = Store(args.store)
+    if args.query:
+        from .browse import SearchBrowser
+        SearchBrowser(st, args.topic, open_pages=args.open, strict=args.strict_robots).run(args.query)
+    sents = [r[1] for r in st.sentences(args.topic)]
+    st.close()
+    r = analyze(sents, args.a, args.b)
+    if not r:
+        print(f"[E-IO] 「{args.topic}」里含「{args.a}」或「{args.b}」的句子太少（各至少 3 句），先用 --query 多搜一点。")
+        return
+    print(f"\n== 视角推理：「{args.a}」vs「{args.b}」（{len(sents)} 句资料）==")
+    for line in r["lines"]:
+        print(line)
+    if args.run:
+        os.makedirs(args.run, exist_ok=True)
+        with open(os.path.join(args.run, "aspects.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(topic=args.topic, **{k: v for k, v in r.items() if k != "lines"}, lines=r["lines"]),
+                               ensure_ascii=False) + "\n")
 
 
 def cmd_crawl(args):
@@ -359,6 +383,9 @@ def _add_train_args(s):
     s.add_argument("--shape", type=float, default=None)
     s.add_argument("--seed", type=int, default=None)
     s.add_argument("--jieba", action="store_true", help="用 jieba 分词（需安装）")
+    s.add_argument("--no-guard", action="store_true", help="关闭防骗评审（隐藏考官 + 作弊扣分 + 回滚）")
+    s.add_argument("--no-reason", action="store_true", help="关闭训练中途的自己拼推理")
+    s.add_argument("--mature", type=float, default=None, help="成功率到多少算'成熟一半'，开始加推理（默认 0.5）")
 
 
 def build_parser():
@@ -439,7 +466,8 @@ def build_parser():
     s = sub.add_parser("search", help="轻量搜索浏览器：用本机网络搜索 → 打开结果页 → 存硬盘")
     s.add_argument("query", nargs="+", help="要搜的词，可以多个，如 \"Claude 评价\"")
     s.add_argument("-t", "--topic", required=True, help="存进知识库的哪个类型")
-    s.add_argument("--engine", default="ddg", choices=["ddg", "wiki"])
+    s.add_argument("--engine", default="all", choices=["all", "bing", "ddg", "wiki"], help="all = 聚合搜索（Bing 首选）")
+    s.add_argument("--strict-robots", action="store_true", help="严格遵守 robots.txt（跳过 Bing）")
     s.add_argument("--results", type=int, default=10, help="每次搜索取几条结果")
     s.add_argument("--open", type=int, default=5, help="每次搜索打开几个结果页")
     s.add_argument("--delay", type=float, default=1.0)
@@ -461,6 +489,17 @@ def build_parser():
     s.add_argument("--data", default="data/train.jsonl")
     s.add_argument("--store", default=DEF_STORE)
     s.set_defaults(func=cmd_reason)
+
+    s = sub.add_parser("aspects", help="视角推理：同一个问题，A 谈价值、B 谈风险，为什么价值会长出大量子内容")
+    s.add_argument("-t", "--topic", required=True)
+    s.add_argument("--a", default="价值", help="A 的视角词（默认 价值）")
+    s.add_argument("--b", default="风险", help="B 的视角词（默认 风险）")
+    s.add_argument("--query", action="append", help="先去聚合搜索这些词")
+    s.add_argument("--open", type=int, default=4)
+    s.add_argument("--strict-robots", action="store_true")
+    s.add_argument("--run", default="runs/eio")
+    s.add_argument("--store", default=DEF_STORE)
+    s.set_defaults(func=cmd_aspects)
 
     s = sub.add_parser("gen", help="生成输出")
     s.add_argument("-c", "--category", required=True)
@@ -500,7 +539,8 @@ def menu():
         print("\n 1) 生成示例数据   2) 训练   3) 不设限训练（随机信息 + 篡改）   4) 爬虫抓取\n"
               " 5) 自我演化（抓→存→训）   6) 生成输出   7) 训练报告   8) 篡改实验报告   9) 知识库\n"
               " b) 本地爬虫：把硬盘资料编进知识库   c) 问它（不会就先翻硬盘 / 上网学）\n"
-              " d) 搜索浏览器（用本机网络搜）   e) 推理（看别人怎么说→自己拼→篡改→找原因）   a) 启动 API   0) 退出")
+              " d) 聚合搜索（Bing 首选，用本机网络）   e) 推理（自己拼→篡改→找原因）   f) 视角推理（价值 vs 风险）\n"
+              " a) 启动 API   0) 退出")
         ch = input("选择 > ").strip()
         try:
             if ch == "1":
@@ -557,6 +597,12 @@ def menu():
                 q = input("先去搜什么？（回车=不搜，用已有知识）> ").strip()
                 m = input("只看含哪个词的句子？（如 Claude，回车=不限）> ").strip()
                 cmd_reason(p.parse_args(["reason", "-t", t] + (["--query", q] if q else []) + (["--must", m] if m else [])))
+            elif ch == "f":
+                t = input("类型 > ").strip()
+                a = input("A 的视角（回车=价值）> ").strip() or "价值"
+                b = input("B 的视角（回车=风险）> ").strip() or "风险"
+                q = input("先去搜什么？（回车=不搜）> ").strip()
+                cmd_aspects(p.parse_args(["aspects", "-t", t, "--a", a, "--b", b] + (["--query", q] if q else [])))
             elif ch == "9":
                 cmd_store(p.parse_args(["store", "--show", "5"]))
             elif ch == "0":

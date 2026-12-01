@@ -37,6 +37,8 @@ jobs:
           ./E-IO ask -c 台风 -p 台风天能出门吗 --roots notes --no-web --min-hits 2 --quick-gens 2 --quick-epochs 3
           ./E-IO store --add 测试 "Claude写代码很强，逻辑严谨。" "Claude回答准确，中文表达流畅。" "Claude的限制太多，用起来麻烦。" "Claude在长文档分析上表现出色。" "Claude偶尔拒绝正常请求，让人失望。"
           ./E-IO reason -t 测试 --must Claude -n 3 --no-train
+          ./E-IO store --add 视角 "AI的价值在于帮助人类提高效率。" "AI的价值观要和人类一致。" "人们讨论AI的价值和意义。" "AI未来可能带来失控风险。" "风险在于将来可能造成损失。" "AI的风险可能威胁人类的价值。"
+          ./E-IO aspects -t 视角
       - uses: actions/upload-artifact@v4
         with:
           name: E-IO-${{ matrix.os }}

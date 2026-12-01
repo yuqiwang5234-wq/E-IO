@@ -18,7 +18,8 @@ import re
 
 import numpy as np
 
-from .meaning import CONTRAST, NEGATORS, Meaning, surface
+from .meaning import CONTRAST, NEG_SEED, NEGATORS, POS_SEED, Meaning, surface
+from .guard import hack_flags
 from .mutate import mutate
 from .text import units, join
 
@@ -116,6 +117,9 @@ class Reasoner:
             for u in pool:
                 if u in seq:
                     continue
+                if u not in own_units:   # 防骗评审：原句外的词最多占 20%，单独的褒贬字不准拿来凑分
+                    if u in POS_SEED or u in NEG_SEED or (sum(1 for x in seq if x not in own_units) + 1) > 0.2 * (len(seq) + 1):
+                        continue
                 # 只试两种位置：接在后面，或按它在原句里的位置插进去
                 pos = len(seq)
                 if u in own_units:
@@ -235,3 +239,153 @@ class Reasoner:
             ex = "、".join(f"「{d['token']}」" for d in ds[:4])
             lines.append(f"{k}：出事 {n} 次，平均让意思掉 {avg:.2f}，其中 {fl} 次褒贬反了。例如 {ex}")
         return dict(rules=lines, tokens=rows[:top])
+
+
+# ---------------- 训练中途：智能体 + 自己拼推理 + 距离评分 + 演化自己的推理 ----------------
+DEFAULT_PARAMS = dict(k_docs=6, w_know=0.6, w_ctx=0.65, step_pen=0.01, min_gain=0.003, max_units=10, keep_agent=0.5)
+
+
+def refine(prompt, start, docs, mm, P, chunk=2, jieba=False):
+    """自己拼推理（看不到答案）：
+    1. 按题目找最相关的几句资料（"知识说这类答案长什么样"）；
+    2. 从智能体自己拼的词组出发，候选 = 它的词组 + 资料里的词组；
+    3. 一个个挑，让"像资料里的答案（w_know）+ 贴题（1-w_know）"涨得最多；涨不动就停。
+    返回 (句子, 推理步骤)。"""
+    old = mm.w_ctx
+    mm.w_ctx = P["w_ctx"]
+    try:
+        if len(docs) > 300:
+            docs = docs[:: max(1, len(docs) // 300)]
+        ranked = sorted(docs, key=lambda d: -mm.sim(prompt, d))[: int(P["k_docs"])]
+        start = list(dict.fromkeys(start))
+        pool = list(dict.fromkeys(start + [u for d in ranked for u in units(d, chunk, jieba)]))[:50]
+
+        def obj(t):
+            txt = join(t)
+            know = max((mm.sim(d, txt) for d in ranked), default=0.0)
+            return P["w_know"] * know + (1 - P["w_know"]) * mm.sim(prompt, txt) - P["step_pen"] * len(t)
+
+        seq = [u for k, u in enumerate(start) if k < len(start) * P["keep_agent"] + 1]   # 保留智能体拼的一部分
+        best = obj(seq) if seq else 0.0
+        steps = [f"保留智能体的「{join(seq)}」"] if seq else []
+        for _ in range(int(P["max_units"])):
+            cand = None
+            for u in pool:
+                if u in seq:
+                    continue
+                for pos in {0, len(seq)}:
+                    t = seq[:pos] + [u] + seq[pos:]
+                    sc = obj(t)
+                    if cand is None or sc > cand[0]:
+                        cand = (sc, t, u)
+            if not cand or cand[0] <= best + P["min_gain"]:
+                break
+            best, seq = cand[0], cand[1]
+            steps.append(f"+「{cand[2]}」")
+        return join(seq), steps
+    finally:
+        mm.w_ctx = old
+
+
+class ReasonEvolver:
+    """模型成熟一半后启动：
+    - 智能体先拼 → 推理在它基础上自己拼（看不到答案）；
+    - 隐藏考官按"离目标还有多远"打距离分（推理看不到答案，考官看得到）；
+    - 推理参数随机变一点，"开发题"距离变小才留下；再到"验证题"复查，开发题变好、验证题变差 = 在骗考官，不采纳；
+    - 训练题上，推理拼得比智能体好的，让智能体模仿（推理教智能体）。"""
+
+    def __init__(self, out_dir, docs, auditor, hidden_targets, chunk=2, jieba=False, seed=0, log=print):
+        self.path = os.path.join(out_dir, "reason_params.json")
+        self.P = dict(DEFAULT_PARAMS)
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as f:
+                self.P.update(json.load(f).get("params", {}))
+        hid = [t for t in hidden_targets if t]
+        # 推理能翻的资料里去掉隐藏考题的答案，防止"偷看答案"
+        self.docs = {c: [d for d in ds if not any(h in d for h in hid)] for c, ds in docs.items()}
+        self.auditor, self.chunk, self.jieba, self.log = auditor, chunk, jieba, log
+        self.mm = Meaning([d for ds in self.docs.values() for d in ds][:4000])   # 推理用自己的意思模型，和考官分开
+        self.rng = np.random.default_rng(seed)
+        self.trace = []
+
+    def _agent_units(self, w, a, it):
+        c = it["category"]
+        seq, _ = a.generate(w.cat_id[c], w.prompt_ids(it["prompt"]), w.pool[c], w.cfg["max_len"], greedy=True)
+        return [w.vocab[i] for i in seq]
+
+    def distance(self, items, P, w, a):
+        raw_d, ds, ex = [], [], []
+        for it in items:
+            docs = self.docs.get(it["category"]) or []
+            if not docs or it["category"] not in w.cat_id:
+                continue
+            us = self._agent_units(w, a, it)
+            raw, _ = self.auditor.score(join(us), it["prompt"], it["target"], us)
+            out, steps = refine(it["prompt"], us, docs, self.mm, P, self.chunk, self.jieba)
+            sc, flags = self.auditor.score(out, it["prompt"], it["target"])
+            raw_d.append(1 - raw)
+            ds.append(1 - sc)
+            if len(ex) < 2:
+                ex.append(dict(prompt=it["prompt"][:30], agent=join(us), out=out, steps=steps[:6],
+                               dist=round(1 - sc, 3), agent_dist=round(1 - raw, 3), flags=flags))
+        m = lambda x: float(np.mean(x)) if x else 1.0
+        return m(ds), m(raw_d), ex
+
+    def teach(self, w, a, items):
+        """训练题上：推理拼的比智能体自己拼的离目标近（这里用训练评审），就让智能体模仿。"""
+        n = 0
+        for it in items:
+            docs = self.docs.get(it["category"]) or []
+            if not docs or it["category"] not in w.cat_id:
+                continue
+            us = self._agent_units(w, a, it)
+            out, _ = refine(it["prompt"], us, docs, self.mm, self.P, self.chunk, self.jieba)
+            ids = [w.idx[u] for u in units(out, self.chunk, self.jieba) if u in w.idx]
+            if not ids or w.judge.sim(out, it["target"]) <= w.judge.sim(join(us), it["target"]) + 0.05:
+                continue
+            if hack_flags(out, it["prompt"], it["target"])[0] > 0:
+                continue
+            c = it["category"]
+            pool = np.unique(np.concatenate([w.pool[c], np.array(ids + [0], dtype=np.int64)]))
+            a.imitate(w.cat_id[c], w.prompt_ids(it["prompt"]), pool, ids, 0.3)
+            n += 1
+        return n
+
+    def step(self, holdout, gen, w, a, train_items=(), tries=3):
+        half = max(1, len(holdout) // 2)
+        dev, test = holdout[:half], holdout[half:] or holdout[:half]
+        d0, _, _ = self.distance(dev, self.P, w, a)
+        t0, raw0, ex0 = self.distance(test, self.P, w, a)
+        best, bestd = self.P, d0
+        for _ in range(tries):
+            Q = dict(best)
+            k = list(DEFAULT_PARAMS)[int(self.rng.integers(len(DEFAULT_PARAMS)))]
+            if k in ("k_docs", "max_units"):
+                Q[k] = int(max(2, Q[k] + self.rng.choice([-2, -1, 1, 2])))
+            else:
+                Q[k] = float(max(0.0, Q[k] * float(np.exp(self.rng.normal(0, 0.3)))))
+                if k in ("w_ctx", "w_know", "keep_agent"):
+                    Q[k] = min(Q[k], 1.0)
+            d, _, _ = self.distance(dev, Q, w, a)
+            if d < bestd - 1e-4:
+                best, bestd = Q, d
+        msg = f"         ↳ 推理：离目标距离 智能体自己 {raw0:.3f} → 加推理 {t0:.3f}"
+        if best is not self.P:
+            t1, raw1, ex1 = self.distance(test, best, w, a)
+            if t1 <= t0 + 1e-4:
+                self.P = best
+                msg += f" → 演化后 {t1:.3f}（开发题、验证题都变近，采纳新推理方式）"
+                t0, ex0 = t1, ex1
+            else:
+                msg += f"（新推理开发题变近 {d0:.3f}→{bestd:.3f}，验证题却变远 {t0:.3f}→{t1:.3f}：像在骗考官，不采纳）"
+        taught = self.teach(w, a, list(train_items)[:20]) if train_items else 0
+        if taught:
+            msg += f"；推理教会智能体 {taught} 题"
+        self.log(msg)
+        if ex0:
+            e = ex0[0]
+            self.log(f"           例：题「{e['prompt']}」 智能体「{e['agent']}」→ 推理「{e['out']}」 距离 {e['agent_dist']:.2f}→{e['dist']:.2f}")
+        self.trace.append(dict(gen=gen, dist=round(t0, 4), agent_dist=round(raw0, 4), params=self.P, examples=ex0))
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(dict(params=self.P, trace=self.trace[-50:]), f, ensure_ascii=False, indent=1)
+        return t0, taught

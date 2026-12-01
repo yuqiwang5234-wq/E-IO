@@ -6,6 +6,7 @@
   GET  /gen?category=天气&prompt=下雨了&n=5
   POST /gen         JSON: {"category": "天气", "prompt": "下雨了", "n": 5, "ref": "可选参考答案", "mutate": 0}
   POST /ask         JSON: {"category": "台风", "prompt": "台风天能出门吗"}
+  POST /aspects     JSON: {"topic": "Claude价值风险", "a": "价值", "b": "风险"}
   POST /reason      JSON: {"topic": "Claude评价", "query": "Claude 评价", "n": 5}  或  {"topic": "Claude评价", "text": "Claude写代码很强"}
                     知识不够先自己补（硬盘 → 网络）、续训，再回答；可以问新类型
 """
@@ -136,8 +137,31 @@ def make_handler(run_dir, store_path=None, roots=None, web=True):
                 st.close()
             self._send(200, {"topic": topic, "cases": cases, "conclusions": concl["rules"], "log": logs[-12:]})
 
+        def _aspects(self, q):
+            from .aspects import analyze
+            from .cli import DEF_STORE
+            from .store import Store
+            topic = str(q.get("topic") or "")[:30]
+            if not topic:
+                return self._send(400, {"error": "需要 topic，可选 a（默认 价值）、b（默认 风险）"})
+            with lock:
+                st = Store(store_path or DEF_STORE)
+                sents = [r[1] for r in st.sentences(topic)]
+                st.close()
+            r = analyze(sents, str(q.get("a") or "价值")[:10], str(q.get("b") or "风险")[:10])
+            if not r:
+                return self._send(400, {"error": "相关句子太少，先用 POST /reason 带 query 去搜"})
+            self._send(200, {"topic": topic, "lines": r["lines"], "tree": r["tree"], "kinds": r["kinds"]})
+
         def do_POST(self):
             u = urllib.parse.urlparse(self.path)
+            if u.path == "/aspects":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    q = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                except Exception:
+                    return self._send(400, {"error": "JSON 格式不对"})
+                return self._aspects(q)
             if u.path == "/reason":
                 try:
                     n = int(self.headers.get("Content-Length", 0))
