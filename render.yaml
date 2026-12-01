@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: e-io
+    runtime: python
+    plan: free
+    buildCommand: pip install numpy
+    startCommand: python -m eio serve --run models/demo --host 0.0.0.0

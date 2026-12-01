@@ -1,0 +1,4 @@
+numpy>=1.24
+# 可选：
+# jieba                    # 中文分词，训练时加 --jieba
+# sentence-transformers    # 句向量评审，训练时加 --judge embed

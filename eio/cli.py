@@ -1,0 +1,504 @@
+"""E-IO 命令行 / EXE 入口。
+
+  eio init                          生成示例数据
+  eio train                         训练（多进程用 CPU，数据和权重都在硬盘）
+  eio train --free --keep-mutations 不设限：随机信息 + 篡改，并把"篡改后更好"的句子写回知识库
+  eio crawl -t 天气 -u <网址>        爬虫：抓网页文字存进硬盘知识库
+  eio evolve -t 天气 --cycles 3      自己抓 → 自己存 → 自己训练，循环演化
+  eio store                         看知识库里有什么
+  eio gen -c 天气 -p 下雨了           生成
+  eio report / eio mutations         训练报告 / 篡改实验报告
+  eio serve --port 8000             启动 HTTP API
+  eio                               不带参数（双击 EXE）进入中文菜单
+"""
+import argparse
+import json
+import os
+import sys
+
+from . import __version__
+from .samples import CORPUS, TRAIN
+
+BANNER = r"""
+  ███████       ██  ██████
+  ██            ██ ██    ██
+  █████  █████  ██ ██    ██
+  ██            ██ ██    ██
+  ███████       ██  ██████    E-IO v{v}  自选 · 自拼 · 自评 · 篡改 · 抓取 · 演化
+"""
+DEF_STORE = os.path.join("eio_data", "store.db")
+
+
+def _utf8():
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
+
+def cmd_init(args):
+    d = args.dir
+    os.makedirs(os.path.join(d, "corpus"), exist_ok=True)
+    with open(os.path.join(d, "train.jsonl"), "w", encoding="utf-8") as f:
+        for i, (c, p, t) in enumerate(TRAIN):
+            f.write(json.dumps({"id": i, "category": c, "prompt": p, "target": t}, ensure_ascii=False) + "\n")
+    for c, lines in CORPUS.items():
+        with open(os.path.join(d, "corpus", f"{c}.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    print(f"[E-IO] 示例数据已生成：{d}/train.jsonl（{len(TRAIN)} 道题）和 {d}/corpus/（{len(CORPUS)} 个类型）")
+
+
+def _train_kwargs(args):
+    return dict(generations=args.generations, gen_epochs=args.gen_epochs, agents=args.agents,
+                threshold=args.threshold, read_threshold=args.read_threshold, grab=args.grab,
+                peer=args.peer, w_style=args.style, judge=args.judge, seed=args.seed, jieba=args.jieba,
+                max_len=args.max_len, lr=args.lr, shape=args.shape, free=args.free, wild=args.wild,
+                mutate=args.mutate, keep_mutations=args.keep_mutations, workers=args.workers,
+                cpu=args.cpu, max_vocab=args.max_vocab, max_items=args.max_items,
+                select=not args.no_select)
+
+
+def cmd_train(args):
+    from .trainer import train
+    data = args.data if args.data and os.path.exists(args.data) else None
+    store = args.store if args.store and (os.path.exists(args.store) or args.keep_mutations) else None
+    if not data and not store:
+        print("[E-IO] 没有数据：先运行 `eio init`（示例数据）或 `eio crawl`（抓网页）。")
+        return
+    if args.fill:
+        _fill_all(args, data)
+        store = args.store
+    train(data, args.corpus, args.out, store_path=store, topics=args.topic or None, resume=args.resume,
+          **_train_kwargs(args))
+    print(f"[E-IO] 已保存到 {args.out}/（world.pkl, agents/*.npz, meta.json, history.csv, mutations.jsonl）")
+
+
+def _fill_all(args, data):
+    """训练前：每个类型检查知识够不够，不够就 硬盘 → 网络 自动补。"""
+    from .learn import fill_gap
+    from .store import Store
+    from .trainer import load_jsonl
+    st = Store(args.store)
+    topics = list(args.topic or [])
+    if not topics:
+        topics = sorted({i["category"] for i in load_jsonl(data)} | set(st.topics()))
+    for t in topics:
+        fill_gap(st, t, t, roots=args.roots, web=not args.no_web, sources=args.source, pages=args.pages_fill,
+                 min_hits=args.min_hits)
+    st.close()
+
+
+def cmd_local(args):
+    from .local import LocalCrawler
+    from .store import Store
+    st = Store(args.store)
+    LocalCrawler(st, args.roots, topic=args.topic, max_files=args.max_files).index()
+    st.close()
+
+
+def cmd_learn(args):
+    from .learn import fill_gap
+    from .store import Store
+    st = Store(args.store)
+    rep = fill_gap(st, args.topic, args.prompt or args.topic, roots=args.roots, web=not args.no_web,
+                   sources=args.source, pages=args.pages_fill, min_hits=args.min_hits)
+    if args.promote:
+        print(f"[E-IO] 临时调入的 {st.cache_promote(args.topic)} 句已永久存进知识库")
+    st.close()
+    return rep
+
+
+def ask(run, category, prompt, store_path=DEF_STORE, roots=None, web=True, sources=("wiki",), pages=3,
+        min_hits=20, data="data/train.jsonl", quick_gens=6, quick_epochs=10, n=5, log=print):
+    """不够就学：查知识库 → 不够自动补（硬盘 → 网络）→ 用新知识快速续训 → 回答。"""
+    from .learn import fill_gap
+    from .store import Store
+    from .trainer import World, generate, train
+    st = Store(store_path)
+    rep = fill_gap(st, category, prompt, roots=roots, web=web, sources=sources, pages=pages, min_hits=min_hits, log=log)
+    st.close()
+    known = os.path.exists(os.path.join(run, "meta.json")) and category in World.load(run).categories
+    if rep["local"] or rep["web"] or not known:
+        log(f"[E-IO] 用新知识续训 {quick_gens} 代 × {quick_epochs} 轮 …")
+        train(data if data and os.path.exists(data) else None, None, run, store_path=store_path,
+              resume=os.path.exists(os.path.join(run, "meta.json")), log=log,
+              generations=quick_gens, gen_epochs=quick_epochs)
+    return rep, generate(run, category, prompt, n=n)
+
+
+def cmd_ask(args):
+    rep, res = ask(args.run, args.category, args.prompt, args.store, args.roots, not args.no_web, args.source,
+                   args.pages_fill, args.min_hits, args.data, args.quick_gens, args.quick_epochs, args.n)
+    print(f"\n题目：[{args.category}] {args.prompt}   （相关知识 {rep['before']} → {rep['after']} 句）")
+    for i, r in enumerate(res, 1):
+        print(f" {i}. {r['text']}   ({r['agent']} 可读{r['read']:.2f} 贴题{r['topical']:.2f})")
+
+
+def cmd_crawl(args):
+    from .crawler import Crawler
+    from .store import Store
+    st = Store(args.store)
+    cr = Crawler(st, args.topic, max_pages=args.pages, delay=args.delay, same_site=not args.any_site,
+                 include=args.include, max_depth=args.depth, respect_robots=not args.ignore_robots)
+    urls = list(args.url or [])
+    if args.urls_file:
+        with open(args.urls_file, encoding="utf-8") as f:
+            urls += [l.strip() for l in f if l.strip().startswith("http")]
+    if urls:
+        cr.seed(urls)
+    cr.run()
+    st.close()
+
+
+def cmd_store(args):
+    from .store import Store
+    if not os.path.exists(args.store):
+        print(f"[E-IO] 知识库还不存在：{args.store}（先 `eio crawl`）")
+        return
+    st = Store(args.store)
+    print(f"\n== 硬盘知识库 {args.store}（{os.path.getsize(args.store) / 1024:.0f} KB）==")
+    for s in st.stats():
+        print(f" [{s['topic']}] {s['sentences']} 句（网上 {s['crawl']} · 硬盘 {s['local']} · 篡改留存 {s['mutation']} · "
+              f"手动 {s['manual']} · 临时调用 {s['cache']}）"
+              f" · {s['pages']} 页 · 待抓 {s['queue']}")
+        if args.show:
+            for _, t, src in st.sentences(s["topic"])[-args.show:]:
+                print(f"     {'✎' if src == 'mutation' else '·'} {t}")
+    if args.purge:
+        print(f"[E-IO] 清掉过期的临时知识 {st.cache_purge()} 句")
+    if args.promote:
+        print(f"[E-IO] 临时调入的 {st.cache_promote()} 句已永久存进知识库")
+    if args.add:
+        n = st.add_sentences(args.add[0], args.add[1:], "manual")
+        print(f"[E-IO] 手动加入 {n} 句到 [{args.add[0]}]")
+    st.close()
+
+
+def cmd_evolve(args):
+    """自己抓 → 自己存 → 自己训练，循环 N 轮。"""
+    from .crawler import Crawler
+    from .store import Store
+    from .trainer import train
+    for cyc in range(1, args.cycles + 1):
+        print(f"\n===== 演化循环 {cyc}/{args.cycles} =====")
+        st = Store(args.store)
+        for t in args.topic:
+            if args.roots:  # 先翻自己的硬盘
+                from .local import recall
+                from .learn import keywords
+                recall(st, args.roots, [t] + keywords(t), t)
+            cr = Crawler(st, t, max_pages=args.pages, delay=args.delay, max_depth=args.depth, include=args.include)
+            if cyc == 1 and args.url:
+                cr.seed(args.url)
+            cr.run()
+        st.close()
+        data = args.data if args.data and os.path.exists(args.data) else None
+        train(data, args.corpus, args.out, store_path=args.store, topics=None,
+              resume=(cyc > 1 or args.resume), **_train_kwargs(args))
+    print(f"\n[E-IO] 演化完成。`eio report --run {args.out}` 看结果，`eio mutations --run {args.out}` 看篡改实验。")
+
+
+def cmd_gen(args):
+    from .trainer import generate
+    res = generate(args.run, args.category, args.prompt, n=args.n, agent=args.agent, ref=args.ref,
+                   mutate_rate=args.mutate)
+    print(f"\n题目：[{args.category}] {args.prompt}")
+    for i, r in enumerate(res, 1):
+        extra = f" 像参考{r['meaning']:.2f}" if r["meaning"] is not None else ""
+        ops = f" 篡改:{'/'.join(r['ops'])}" if r["ops"] else ""
+        print(f" {i}. {r['text']}   ({r['agent']} 可读{r['read']:.2f} 贴题{r['topical']:.2f}{extra}{ops})")
+
+
+def _demo_model():
+    """自带的已训练模型：源码里在 models/demo，EXE 里打包在临时目录。"""
+    for base in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "."):
+        if base and os.path.exists(os.path.join(base, "models", "demo", "meta.json")):
+            return os.path.join(base, "models", "demo")
+    return "models/demo"
+
+
+def cmd_serve(args):
+    from .server import serve
+    run = args.run or ("runs/eio" if os.path.exists("runs/eio/meta.json") else _demo_model())
+    port = int(os.environ.get("PORT", args.port))
+    serve(run, args.host, port, args.store, args.roots, not args.no_web)
+
+
+def cmd_report(args):
+    meta_p = os.path.join(args.run, "meta.json")
+    if not os.path.exists(meta_p):
+        print(f"[E-IO] {args.run} 里还没有训练结果，先运行 `eio train`。")
+        return
+    with open(meta_p, encoding="utf-8") as f:
+        meta = json.load(f)
+    hist = meta.get("history", [])
+    last = hist[-1] if hist else {}
+    print(f"\n== E-IO 训练报告（{last.get('gen', 0)} 代 / {last.get('epochs', 0)} 轮）==")
+    for a in meta["agents"]:
+        n = a["name"]
+        line = (f" {n}: 成功率 {last.get(n + '_success', 0):.0%} | 意思 {last.get(n + '_meaning', 0):.2f} | "
+                f"可读 {last.get(n + '_read', 0):.2f} | 风格 {last.get(n + '_style', 0):+.2f} | "
+                f"差距 {last.get(n + '_gap', 0):+.0%}")
+        if a.get("mut"):
+            line += f" | 篡改率 {a['mut']:.0%}（平均影响 {a['mut_gain']:+.3f}）"
+        if len(a.get("lineage", [])) > 1:
+            line += f" | 家谱 {''.join(a['lineage'])}"
+        print(line)
+    print("\n== 每道题最好的成功输出（不用一模一样，意思对就行）==")
+    for b in sorted(meta["best"], key=lambda x: -x["reward"])[: args.limit]:
+        print(f" [{b['agent'][-1]}] {b['prompt']}\n     标准：{b['target']}\n     输出：{b['text']}"
+              f"   (意思{b['meaning']:.2f} 可读{b['read']:.2f})")
+
+
+def cmd_mutations(args):
+    p = os.path.join(args.run, "mutations.jsonl")
+    if not os.path.exists(p) or os.path.getsize(p) == 0:
+        print("[E-IO] 还没有篡改记录。训练时加 --mutate 0.1 或 --free。")
+        return
+    ev = [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()]
+    up = [e for e in ev if e["delta"] > 0]
+    down = [e for e in ev if e["delta"] < 0]
+    print(f"\n== 篡改实验：共 {len(ev)} 次，变好 {len(up)}（{len(up) / len(ev):.0%}），变差 {len(down)} ==")
+    by = {}
+    for e in ev:
+        for op in e["ops"]:
+            d = by.setdefault(op, [0, 0, 0.0])
+            d[0] += 1; d[1] += e["delta"] > 0; d[2] += e["delta"]
+    print(" 各种篡改的效果：")
+    for op, (n, u, s) in sorted(by.items(), key=lambda x: -x[1][2] / x[1][0]):
+        print(f"   {op:<4} {n:>5} 次  变好 {u / n:>4.0%}  平均影响 {s / n:+.3f}")
+    print("\n 篡改后反而更好的例子：")
+    for e in sorted(up, key=lambda e: -e["delta"])[: args.limit]:
+        print(f"   {e['before']}  →  {e['after']}   ({'/'.join(e['ops'])} {e['delta']:+.2f}{' ✓成功' if e['ok'] else ''})")
+    print("\n 篡改后变糟的例子：")
+    for e in sorted(down, key=lambda e: e["delta"])[: args.limit]:
+        print(f"   {e['before']}  →  {e['after']}   ({'/'.join(e['ops'])} {e['delta']:+.2f})")
+
+
+def _add_fill_args(s):
+    s.add_argument("--roots", action="append", help="本地爬虫翻哪些硬盘目录（可多次），如 D:\\资料")
+    s.add_argument("--no-web", action="store_true", help="只翻硬盘，不上网")
+    s.add_argument("--source", action="append", choices=["wiki", "baike"], help="上网补知识的来源（默认 wiki）")
+    s.add_argument("--pages-fill", type=int, default=3, help="每个关键词最多抓几页")
+    s.add_argument("--min-hits", type=int, default=20, help="相关句子少于这个数就算'知识不够'")
+
+
+def _add_train_args(s):
+    s.add_argument("--data", default="data/train.jsonl")
+    s.add_argument("--corpus", default="data/corpus", help="每个类型一个 .txt")
+    s.add_argument("--store", default=DEF_STORE, help="硬盘知识库（爬虫存的信息）")
+    s.add_argument("--out", default="runs/eio")
+    s.add_argument("--resume", action="store_true", help="接着上次的权重继续训练（新词组会自动扩容）")
+    s.add_argument("--fill", action="store_true", help="训练前检查每个类型知识够不够，不够自动补（硬盘 → 网络）")
+    s.add_argument("--generations", type=int, default=None, help="代数（默认 20）")
+    s.add_argument("--gen-epochs", type=int, default=None, help="每代训练几轮（默认 10）")
+    s.add_argument("--agents", type=int, default=None, help="几个智能体互相比较（默认 3）")
+    s.add_argument("--threshold", type=float, default=None, help="意思相似度达到多少算'像'（默认 0.55）")
+    s.add_argument("--read-threshold", type=float, default=None, help="可读性达到多少算'能看懂'（默认 0.6）")
+    s.add_argument("--grab", type=int, default=None, help=">0 时自己挑 N 份资料组成词组池")
+    s.add_argument("--peer", type=float, default=None, help="向别人的成功学习的力度（默认 0.5）")
+    s.add_argument("--style", type=float, default=None, help="风格权重（默认 0.3）")
+    s.add_argument("--free", action="store_true", help="不设限：混入随机信息 + 篡改，篡改率最高可进化到 90%%")
+    s.add_argument("--wild", type=float, default=None, help="每次有多大概率混入随机信息（--free 时默认 0.3）")
+    s.add_argument("--mutate", type=float, default=None, help="初始篡改率（--free 时默认 0.15）")
+    s.add_argument("--keep-mutations", action="store_true", help="篡改后更好的句子写回硬盘知识库")
+    s.add_argument("--workers", type=int, default=None, help="CPU 进程数（默认按 --cpu 自动）")
+    s.add_argument("--cpu", type=float, default=None, help="给 AI 用多少比例的 CPU 核心（默认 1.0 = 全部）")
+    s.add_argument("--max-vocab", type=int, default=None, help="词组上限（默认 3000，越大越吃内存）")
+    s.add_argument("--max-items", type=int, default=None, help="每代最多练多少道题（默认 400）")
+    s.add_argument("--no-select", action="store_true", help="关闭淘汰 / 变异后代")
+    s.add_argument("--judge", choices=["ngram", "embed"], default=None)
+    s.add_argument("--max-len", type=int, default=None)
+    s.add_argument("--lr", type=float, default=None)
+    s.add_argument("--shape", type=float, default=None)
+    s.add_argument("--seed", type=int, default=None)
+    s.add_argument("--jieba", action="store_true", help="用 jieba 分词（需安装）")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="eio", description="E-IO：自选自拼、按意思评分、篡改实验、爬虫抓取、自我演化。")
+    p.add_argument("--version", action="version", version=f"E-IO {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("init", help="生成示例数据")
+    s.add_argument("--dir", default="data")
+    s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("train", help="训练 / 演化")
+    _add_train_args(s)
+    _add_fill_args(s)
+    s.add_argument("-t", "--topic", action="append", help="只用知识库里的这些类型")
+    s.set_defaults(func=cmd_train)
+
+    s = sub.add_parser("crawl", help="爬虫：抓网页存进硬盘知识库")
+    s.add_argument("-t", "--topic", required=True, help="存到哪个类型")
+    s.add_argument("-u", "--url", action="append", help="起始网址（可多个）")
+    s.add_argument("--urls-file", help="每行一个网址")
+    s.add_argument("--pages", type=int, default=20)
+    s.add_argument("--depth", type=int, default=2, help="从起始页往下点几层链接")
+    s.add_argument("--delay", type=float, default=1.0, help="每页间隔秒数（别太快，对网站礼貌）")
+    s.add_argument("--include", help="只抓网址匹配这个正则的页面")
+    s.add_argument("--any-site", action="store_true", help="允许跳到别的网站")
+    s.add_argument("--ignore-robots", action="store_true", help="不看 robots.txt（只对你自己的网站用）")
+    s.add_argument("--store", default=DEF_STORE)
+    s.set_defaults(func=cmd_crawl)
+
+    s = sub.add_parser("store", help="查看 / 手动加入知识库")
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--show", type=int, default=0, help="每个类型显示最后 N 句")
+    s.add_argument("--add", nargs="+", metavar=("类型", "句子"), help="手动加句子")
+    s.add_argument("--promote", action="store_true", help="把临时调用区的知识永久存下")
+    s.add_argument("--purge", action="store_true", help="清掉过期的临时知识")
+    s.set_defaults(func=cmd_store)
+
+    s = sub.add_parser("evolve", help="自己抓 → 自己存 → 自己训练，循环演化")
+    _add_train_args(s)
+    _add_fill_args(s)
+    s.add_argument("-t", "--topic", action="append", required=True)
+    s.add_argument("-u", "--url", action="append", help="第一轮的起始网址")
+    s.add_argument("--cycles", type=int, default=3)
+    s.add_argument("--include", help="只抓网址匹配这个正则的页面")
+    s.add_argument("--pages", type=int, default=10, help="每轮每个类型抓几页")
+    s.add_argument("--depth", type=int, default=2)
+    s.add_argument("--delay", type=float, default=1.0)
+    s.set_defaults(func=cmd_evolve)
+
+    s = sub.add_parser("local", help="本地爬虫：把硬盘上的文本文件编进知识库（增量更新）")
+    s.add_argument("--roots", action="append", required=True, help="目录或文件，可多次")
+    s.add_argument("-t", "--topic", help="都归到这个类型（默认用文件夹名）")
+    s.add_argument("--max-files", type=int, default=2000)
+    s.add_argument("--store", default=DEF_STORE)
+    s.set_defaults(func=cmd_local)
+
+    s = sub.add_parser("learn", help="检查某个类型知识够不够，不够就 硬盘 → 网络 自动补")
+    s.add_argument("-t", "--topic", required=True)
+    s.add_argument("-p", "--prompt", help="具体题目（按它抽关键词）")
+    s.add_argument("--promote", action="store_true", help="把硬盘临时调来的也永久存下")
+    s.add_argument("--store", default=DEF_STORE)
+    _add_fill_args(s)
+    s.set_defaults(func=cmd_learn)
+
+    s = sub.add_parser("ask", help="问它：知识不够先自己补、续训，再回答")
+    s.add_argument("-c", "--category", required=True)
+    s.add_argument("-p", "--prompt", required=True)
+    s.add_argument("-n", type=int, default=5)
+    s.add_argument("--run", default="runs/eio")
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--data", default="data/train.jsonl")
+    s.add_argument("--quick-gens", type=int, default=6)
+    s.add_argument("--quick-epochs", type=int, default=10)
+    _add_fill_args(s)
+    s.set_defaults(func=cmd_ask)
+
+    s = sub.add_parser("gen", help="生成输出")
+    s.add_argument("-c", "--category", required=True)
+    s.add_argument("-p", "--prompt", required=True)
+    s.add_argument("-n", type=int, default=5)
+    s.add_argument("--ref", help="可选：参考答案")
+    s.add_argument("--agent", help="只用某个智能体，如 E-IO-A")
+    s.add_argument("--mutate", type=float, help="生成时的篡改率（默认用它自己进化出来的）")
+    s.add_argument("--run", default="runs/eio")
+    s.set_defaults(func=cmd_gen)
+
+    s = sub.add_parser("serve", help="启动 HTTP API（浏览器打开即可试）")
+    s.add_argument("--run", default=None, help="模型目录（默认 runs/eio，没有就用自带的 models/demo）")
+    s.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 局域网 / 服务器可访问")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--roots", action="append", help="POST /ask 时本地爬虫翻哪些目录")
+    s.add_argument("--no-web", action="store_true", help="POST /ask 时不上网")
+    s.set_defaults(func=cmd_serve)
+
+    s = sub.add_parser("report", help="训练报告")
+    s.add_argument("--run", default="runs/eio")
+    s.add_argument("--limit", type=int, default=10)
+    s.set_defaults(func=cmd_report)
+
+    s = sub.add_parser("mutations", help="篡改实验报告：篡改后发生了什么")
+    s.add_argument("--run", default="runs/eio")
+    s.add_argument("--limit", type=int, default=8)
+    s.set_defaults(func=cmd_mutations)
+    return p
+
+
+def menu():
+    print(BANNER.format(v=__version__))
+    p = build_parser()
+    while True:
+        print("\n 1) 生成示例数据   2) 训练   3) 不设限训练（随机信息 + 篡改）   4) 爬虫抓取\n"
+              " 5) 自我演化（抓→存→训）   6) 生成输出   7) 训练报告   8) 篡改实验报告   9) 知识库\n"
+              " b) 本地爬虫：把硬盘资料编进知识库   c) 问它（不会就先翻硬盘 / 上网学）   a) 启动 API   0) 退出")
+        ch = input("选择 > ").strip()
+        try:
+            if ch == "1":
+                cmd_init(p.parse_args(["init"]))
+            elif ch in ("2", "3"):
+                g = input("代数（回车=20）> ").strip() or "20"
+                cpu = input("给 AI 用多少 CPU（0.1~1，回车=1）> ").strip() or "1"
+                argv = ["train", "--generations", g, "--cpu", cpu]
+                if ch == "3":
+                    argv += ["--free"]
+                    if input("篡改后更好的句子写回知识库？(y/N) > ").strip().lower() == "y":
+                        argv += ["--keep-mutations"]
+                cmd_train(p.parse_args(argv))
+            elif ch == "4":
+                t = input("类型名（如 天气）> ").strip()
+                u = input("起始网址（回车=接着上次的队列）> ").strip()
+                n = input("抓几页（回车=20）> ").strip() or "20"
+                argv = ["crawl", "-t", t, "--pages", n] + (["-u", u] if u else [])
+                cmd_crawl(p.parse_args(argv))
+            elif ch == "5":
+                t = input("类型名 > ").strip()
+                u = input("起始网址 > ").strip()
+                c = input("循环几轮（回车=3）> ").strip() or "3"
+                argv = ["evolve", "-t", t, "--cycles", c, "--generations", "6", "--free", "--keep-mutations"]
+                if u:
+                    argv += ["-u", u]
+                cmd_evolve(p.parse_args(argv))
+            elif ch == "6":
+                c = input("类型 > ").strip()
+                q = input("题目 > ").strip()
+                cmd_gen(p.parse_args(["gen", "-c", c, "-p", q]))
+            elif ch == "7":
+                cmd_report(p.parse_args(["report"]))
+            elif ch == "8":
+                cmd_mutations(p.parse_args(["mutations"]))
+            elif ch == "a":
+                roots = input(" 让它不会时翻哪个硬盘目录？（回车跳过）：").strip()
+                cmd_serve(p.parse_args(["serve"] + (["--roots", roots] if roots else [])))
+            elif ch == "b":
+                r = input("硬盘目录（如 D:\\资料）> ").strip()
+                cmd_local(p.parse_args(["local", "--roots", r]))
+            elif ch == "c":
+                c = input("类型（可以是新的，如 台风）> ").strip()
+                q = input("题目 > ").strip()
+                r = input("不够时翻哪个硬盘目录？（回车跳过）> ").strip()
+                w = input("硬盘也不够时上网爬？(Y/n) > ").strip().lower()
+                cmd_ask(p.parse_args(["ask", "-c", c, "-p", q] + (["--roots", r] if r else []) + (["--no-web"] if w == "n" else [])))
+            elif ch == "9":
+                cmd_store(p.parse_args(["store", "--show", "5"]))
+            elif ch == "0":
+                return
+        except SystemExit as e:
+            if e.code not in (None, 0):
+                print(e)
+        except Exception as e:
+            print(f"[E-IO] 出错：{e}")
+
+
+def main(argv=None):
+    _utf8()
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        menu()
+        return
+    args = build_parser().parse_args(argv)
+    if not getattr(args, "func", None):
+        build_parser().print_help()
+        return
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

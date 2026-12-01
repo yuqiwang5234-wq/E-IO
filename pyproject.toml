@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "e-io"
+version = "0.3.0"
+description = "E-IO：让 AI 从词组里自选自拼，按意思相似度、可读性和自己的风格训练"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+jieba = ["jieba"]
+embed = ["sentence-transformers"]
+
+[project.scripts]
+eio = "eio.cli:main"
+
+[tool.setuptools]
+packages = ["eio"]

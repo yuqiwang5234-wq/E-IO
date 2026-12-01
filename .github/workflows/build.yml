@@ -1,0 +1,42 @@
+name: Build E-IO
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install numpy pyinstaller
+      - run: python -m PyInstaller --onefile --console --name E-IO --add-data "models/demo${{ runner.os == 'Windows' && ';' || ':' }}models/demo" eio_main.py
+      - name: Smoke test
+        shell: bash
+        run: |
+          cd dist
+          ./E-IO init
+          ./E-IO train --generations 3 --gen-epochs 3
+          ./E-IO train --generations 2 --gen-epochs 2 --free --keep-mutations --out runs/free
+          ./E-IO report --limit 3
+          ./E-IO mutations --run runs/free --limit 2
+          mkdir -p notes/typhoon
+          printf '台风来临前要关好门窗。\n台风天尽量不要出门，远离广告牌和大树。\n台风过后要注意积水和掉落的电线。\n' > notes/typhoon/a.txt
+          ./E-IO local --roots notes
+          ./E-IO ask -c 台风 -p 台风天能出门吗 --roots notes --no-web --min-hits 2 --quick-gens 2 --quick-epochs 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: E-IO-${{ matrix.os }}
+          path: dist/E-IO*
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/E-IO*
