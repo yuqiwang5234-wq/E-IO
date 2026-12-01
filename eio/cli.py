@@ -198,8 +198,8 @@ def cmd_crawl(args):
 
 def cmd_store(args):
     from .store import Store
-    if not os.path.exists(args.store):
-        print(f"[E-IO] 知识库还不存在：{args.store}（先 `eio crawl`）")
+    if not os.path.exists(args.store) and not args.add:
+        print(f"[E-IO] 知识库还不存在：{args.store}（先 `eio crawl` / `eio search`，或用 --add 手动加）")
         return
     st = Store(args.store)
     print(f"\n== 硬盘知识库 {args.store}（{os.path.getsize(args.store) / 1024:.0f} KB）==")
