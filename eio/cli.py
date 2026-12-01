@@ -273,6 +273,34 @@ def cmd_teacher(args):
     print(f"[E-IO] 存进知识库 {n} 句。接着训练：E-IO train --data 默认 即会读到；或 E-IO ask -c {args.topic} -p ...")
 
 
+def cmd_probe(args):
+    from .probe import run_probe
+    from .store import Store
+    os.makedirs(args.run, exist_ok=True)
+    st = Store(args.store)
+    try:
+        run_probe(args.run, st, web=not args.no_web)
+    finally:
+        st.close()
+
+
+def cmd_answer(args):
+    from .answer import build, save_trace
+    from .learn import fill_gap
+    from .store import Store
+    st = Store(args.store)
+    try:
+        if not args.no_web:
+            fill_gap(st, args.topic or args.question[:6], args.question, web=True)
+        ans, tr = build(args.question, store=st, term=args.term)
+        print(ans)
+        print("各环节评分：", tr["scores"])
+        if args.run:
+            print("过程存档：", save_trace(tr, args.run))
+    finally:
+        st.close()
+
+
 def cmd_math_data(args):
     from .mathdata import write
     n = write(args.dir, args.n, args.seed)
@@ -538,6 +566,21 @@ def build_parser():
     s.add_argument("--run", default="runs/eio")
     s.add_argument("--store", default=DEF_STORE)
     s.set_defaults(func=cmd_aspects)
+
+    s = sub.add_parser("probe", help="严格测试：实体区分 / 逻辑关系 / 数学知识组织 + 回归样本复测（逐环节打分）")
+    s.add_argument("--run", default="runs/PO-1max")
+    s.add_argument("--store", default="eio_data/store.db")
+    s.add_argument("--no-web", action="store_true", help="不上网补知识，只用知识库")
+    s.set_defaults(func=cmd_probe)
+
+    s = sub.add_parser("answer", help="结构化回答：要求→候选→完整句→实体消歧→证据→已证明/未证明→关系→组织（不知道就说不知道）")
+    s.add_argument("question")
+    s.add_argument("--term", help="问题里的关键实体，如 Claude")
+    s.add_argument("-t", "--topic", help="知识库类型")
+    s.add_argument("--store", default="eio_data/store.db")
+    s.add_argument("--run", help="把过程存到 <run>/traces/")
+    s.add_argument("--no-web", action="store_true")
+    s.set_defaults(func=cmd_answer)
 
     s = sub.add_parser("math-data", help="生成数学推理题库（PO-1max 用）")
     s.add_argument("--dir", default="po1max_data")
