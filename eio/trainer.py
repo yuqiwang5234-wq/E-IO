@@ -28,7 +28,7 @@ DEFAULTS = dict(
     w_meaning=1.0, w_read=0.5, w_style=0.3, peer=0.5, grab=0, lr=0.1, judge="ngram", seed=7,
     chunk=2, jieba=False, shape=0.5,
     free=False, wild=0.0, wild_k=30, mutate=0.0, keep_mutations=False,
-    workers=0, cpu=1.0, max_vocab=3000, max_items=400, max_docs=3000, select=True, pool_cap=300,
+    focus=None, workers=0, cpu=1.0, max_vocab=3000, max_items=400, max_docs=3000, select=True, pool_cap=300,
 )
 
 
@@ -83,6 +83,11 @@ def gather(cfg, data_path, corpus_dir, store_path, topics=None):
             if topics and t not in topics:
                 continue
             rows = st.sentences(t, limit=cfg["max_docs"])
+            kws = (cfg.get("focus") or {}).get(t)
+            if kws:  # 只学和题目相关的知识（检索），不相关的先放着
+                hit = [r for r in rows if any(k in r[1] for k in kws)]
+                if len(hit) >= 20:
+                    rows = hit
             docs.setdefault(t, []).extend(r[1] for r in rows)
             for sid, text, src in rows:
                 # 长句切成短分句当自测题（太长的句子靠拼词组很难拼出来）
@@ -458,6 +463,7 @@ def save_meta(out_dir, cfg, names, best, item_info, history):
 
 # ---------------- 生成 ----------------
 _GEN_CACHE = {}
+_CJK = re.compile(r"[\u3400-\u9fff]")
 
 def generate(out_dir, category, prompt, n=5, samples=24, agent=None, ref=None, mutate_rate=None):
     key = (out_dir, os.path.getmtime(os.path.join(out_dir, "meta.json")))
@@ -489,7 +495,9 @@ def generate(out_dir, category, prompt, n=5, samples=24, agent=None, ref=None, m
             read = w.readability.score(us, tlen)
             topical = w.judge.sim(out, prompt)
             meaning = w.judge.sim(out, ref) if ref else None
-            score = read + 0.5 * topical + (meaning or 0)
+            score = read + 1.0 * topical + (meaning or 0)
+            if _CJK.search(prompt) and len(_CJK.findall(out)) < 2:
+                score -= 1.0   # 中文题目却只回了数字 / 英文，降分
             if out not in cand or cand[out]["score"] < score:
                 cand[out] = dict(text=out, agent=a.name, score=score, read=read, topical=topical,
                                  meaning=meaning, ops=ops)

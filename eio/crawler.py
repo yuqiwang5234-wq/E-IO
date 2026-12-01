@@ -15,7 +15,9 @@ _SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "header", "form"
 _BLOCK = {"p", "div", "li", "br", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "tr", "section",
           "article", "blockquote", "dd", "dt"}
 _JUNK = re.compile(r"条目|来源请求|需补充来源|维基|Wikipedia|编辑本段|编辑链接|本页面|版权|隐私政策|免责声明|Cookie|登录|注册|"
-                   r"跳转到|导航|分类：|检索自|最后修订|知识共享|ISBN|doi:|^参见|^外部链接|^参考|分享到|扫码|下载APP|百度百科|百科名片")
+                   r"跳转到|导航|分类：|检索自|最后修订|知识共享|ISBN|doi:|^参见|^外部链接|^参考|分享到|扫码|下载APP|百度百科|百科名片|引文格式|维护|案例库|^[\w\s]{0,8}$")
+_REF = re.compile(r"存档|原始内容|访问日期|检索日期|arXiv|https?://|www\.|\(PDF\)|ISSN|Retrieved|Archived|"
+                  r"^\d{4}[-年]|^[\^↑]|第\d+页|出版社|期刊|Vol\.|pp\.|et al")
 _SENT = re.compile(r"(?<=[。！？!?；;])|\n|(?<=\.)\s+")
 
 
@@ -59,8 +61,11 @@ def split_sentences(text, min_len=6, max_len=80):
         s = re.sub(r"\[\d+\]", "", s)               # 去掉维基的 [1] 注释号
         if not (min_len <= len(s) <= max_len) or s in seen:
             continue
-        if _JUNK.search(s):
+        if _JUNK.search(s) or _REF.search(s):
             continue
+        cjk = len(re.findall(r"[\u3400-\u9fff]", s))
+        if cjk < len(s) * 0.5:
+            continue   # 数字 / 符号太多（多半是参考文献、日期、表格）
         good = sum(ch.isalnum() for ch in s) / len(s)
         if good < 0.6:
             continue

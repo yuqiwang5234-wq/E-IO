@@ -53,14 +53,15 @@ def fill_gap(store, topic, prompt="", roots=None, web=True, sources=("wiki",), p
     sources = sources or ("wiki",)
     before, kws = coverage(store, topic, prompt or topic)
     rep = dict(topic=topic, keywords=kws, before=before, local=0, web=0, after=before, enough=before >= min_hits)
-    if rep["enough"]:
-        log(f"[补知识] 「{topic}」知识库里已有 {before} 句相关的，够用。")
-        return rep
-    log(f"[补知识] 「{topic}」只有 {before} 句相关（要 {min_hits}），开始补：关键词 {'/'.join(kws) or topic}")
     terms = kws or [topic]
-    if roots:
+    if roots:  # 本地抓取：给了硬盘目录就总是先翻一遍（很快），把新的相关句子临时调过来
         rep["local"] = recall(store, roots, terms + ([topic] if topic not in terms else []), topic, log=log)
         rep["after"], _ = coverage(store, topic, prompt or topic)
+        rep["enough"] = rep["after"] >= min_hits
+    if rep["enough"]:
+        log(f"[补知识] 「{topic}」知识库里已有 {rep['after']} 句相关的，够用。")
+        return rep
+    log(f"[补知识] 「{topic}」只有 {rep['after']} 句相关（要 {min_hits}），上网补：关键词 {'/'.join(kws) or topic}")
     if rep["after"] < min_hits and web:
         seeds = []
         for src in sources:

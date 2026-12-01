@@ -110,7 +110,7 @@ def cmd_learn(args):
 
 
 def ask(run, category, prompt, store_path=DEF_STORE, roots=None, web=True, sources=("wiki",), pages=3,
-        min_hits=20, data="data/train.jsonl", quick_gens=6, quick_epochs=10, n=5, log=print):
+        min_hits=20, data="data/train.jsonl", quick_gens=6, quick_epochs=10, n=5, log=print, retrain=True):
     """不够就学：查知识库 → 不够自动补（硬盘 → 网络）→ 用新知识快速续训 → 回答。"""
     from .learn import fill_gap
     from .store import Store
@@ -119,11 +119,11 @@ def ask(run, category, prompt, store_path=DEF_STORE, roots=None, web=True, sourc
     rep = fill_gap(st, category, prompt, roots=roots, web=web, sources=sources, pages=pages, min_hits=min_hits, log=log)
     st.close()
     known = os.path.exists(os.path.join(run, "meta.json")) and category in World.load(run).categories
-    if rep["local"] or rep["web"] or not known:
+    if rep["local"] or rep["web"] or not known or retrain:
         log(f"[E-IO] 用新知识续训 {quick_gens} 代 × {quick_epochs} 轮 …")
         train(data if data and os.path.exists(data) else None, None, run, store_path=store_path,
               resume=os.path.exists(os.path.join(run, "meta.json")), log=log,
-              generations=quick_gens, gen_epochs=quick_epochs)
+              generations=quick_gens, gen_epochs=quick_epochs, focus={category: rep["keywords"] or [category]})
     return rep, generate(run, category, prompt, n=n)
 
 
