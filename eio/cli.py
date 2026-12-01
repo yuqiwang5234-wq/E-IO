@@ -301,6 +301,84 @@ def cmd_answer(args):
         st.close()
 
 
+def cmd_think(args):
+    from .brain import think
+    from .store import Store
+    st = Store(args.store)
+    try:
+        ans, tr = think(args.question, store=st, run_dir=args.run, roots=args.roots, web=args.web, topic=args.topic,
+                        term=args.term, rounds=args.rounds)
+    finally:
+        st.close()
+    print("\n" + ans)
+    print("\n评估器打分：", tr["4_EVALUATOR_final"]["scores"], "；问题：", "；".join(tr["4_EVALUATOR_final"]["why"]) or "无")
+    if tr.get("trace_file"):
+        print("完整思考过程：", tr["trace_file"])
+
+
+def cmd_params(args):
+    from .params import count, human
+    r = count(args.run)
+    if not r["agents"]:
+        print(f"[E-IO] {args.run} 里没有模型")
+        return
+    for a in r["agents"]:
+        print(f"  {a['agent']}：词组 {a['vocab']}，类型 {a['categories']}，参数容量 {human(a['capacity'])}，"
+              f"真正练到的 {human(a['trained'])}（{a['share']:.1%}）")
+    print(f"[E-IO] {args.run}：参数容量合计 {human(r['capacity'])}（{r['capacity']:,}），真正练到的 {human(r['trained'])}（{r['trained']:,}）")
+    print("       参数量由词组数决定（每个智能体 ≈ 2 × 词组数²），CPU 只决定练得多快，不决定模型多大。")
+
+
+def cmd_update(args):
+    from .update import check, update
+    if args.check:
+        check()
+    else:
+        update(force=args.force)
+
+
+def cmd_quick(args):
+    """一键训练：把资料文件夹拖进来 → 编进知识库 → 训练（能接着上次练）→ 严格测试。"""
+    from .local import LocalCrawler
+    from .store import Store
+    from .trainer import train
+    print("===== E-IO 一键训练 =====")
+    data = args.data if os.path.exists(args.data) else None
+    if args.math and not data:
+        from .mathdata import write
+        write("data_math", 600, 0)
+        data = os.path.join("data_math", "train.jsonl")
+        print(f"[1/4] 生成数学题库 {data}")
+    if args.roots:
+        st = Store(args.store)
+        print(f"[1/4] 本地爬虫：把 {'、'.join(args.roots)} 编进知识库（只读新文件和改过的文件）")
+        LocalCrawler(st, args.roots, max_files=args.max_files).index()
+        topics = st.topics()
+        st.close()
+    else:
+        topics = []
+    if not data and not topics:
+        print("[E-IO] 没有资料：把放 .txt/.md/.docx 等文件的文件夹拖到 E-IO.exe 上，或运行 E-IO quick --roots 文件夹")
+        return
+    resume = os.path.exists(os.path.join(args.out, "meta.json"))
+    print(f"[2/4] {'接着上次' if resume else '从头'}训练 {args.out}：{args.generations} 代，CPU {args.cpu:.0%}")
+    train(data, args.corpus if data and os.path.isdir(args.corpus) else None, args.out,
+          store_path=args.store if topics else None, resume=resume,
+          generations=args.generations, gen_epochs=args.gen_epochs, cpu=args.cpu,
+          tools=("math",) if args.math else None, save_every=5)
+    print("[3/4] 参数量：")
+    cmd_params(argparse.Namespace(run=args.out))
+    if not args.no_probe:
+        print("[4/4] 严格测试 + 回归复测")
+        from .probe import run_probe
+        st = Store(args.store)
+        try:
+            run_probe(args.out, st, web=False)
+        finally:
+            st.close()
+    print(f"\n[E-IO] 完成。问它：E-IO think \"你的问题\" --run {args.out}")
+
+
 def cmd_math_data(args):
     from .mathdata import write
     n = write(args.dir, args.n, args.seed)
@@ -567,6 +645,40 @@ def build_parser():
     s.add_argument("--store", default=DEF_STORE)
     s.set_defaults(func=cmd_aspects)
 
+    s = sub.add_parser("think", help="PO-1max 架构思考：输入→编码器→前额区(拼接/想象/修改/工作记忆)⇄评估器 循环→答案生成器")
+    s.add_argument("question")
+    s.add_argument("--run", default="runs/PO-1max", help="用哪个模型（智能体 + 以前的思考记录）")
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--term", help="问题里的关键实体")
+    s.add_argument("-t", "--topic")
+    s.add_argument("--roots", action="append", help="先翻这些硬盘目录")
+    s.add_argument("--web", action="store_true", help="知识不够时上网补")
+    s.add_argument("--rounds", type=int, default=8, help="前额区和评估器最多来回几轮")
+    s.set_defaults(func=cmd_think)
+
+    s = sub.add_parser("params", help="模型有多少参数（容量 / 真正练到的）")
+    s.add_argument("--run", default="runs/PO-1max")
+    s.set_defaults(func=cmd_params)
+
+    s = sub.add_parser("update", help="检查并更新到 GitHub 上的最新版")
+    s.add_argument("--check", action="store_true", help="只检查，不下载")
+    s.add_argument("--force", action="store_true", help="版本相同也重新下载")
+    s.set_defaults(func=cmd_update)
+
+    s = sub.add_parser("quick", help="一键训练：资料文件夹 → 知识库 → 训练（自动接着上次）→ 测试")
+    s.add_argument("--roots", action="append", help="资料文件夹（可多次）；也可以把文件夹直接拖到 E-IO.exe 上")
+    s.add_argument("--out", default="runs/PO-1max")
+    s.add_argument("--generations", type=int, default=20)
+    s.add_argument("--gen-epochs", type=int, default=8)
+    s.add_argument("--cpu", type=float, default=0.75, help="给训练用多少 CPU（0.1~1）")
+    s.add_argument("--math", action="store_true", help="同时练数学推理（自动生成题库，带计算工具）")
+    s.add_argument("--data", default="data/train.jsonl")
+    s.add_argument("--corpus", default="data/corpus")
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--max-files", type=int, default=5000)
+    s.add_argument("--no-probe", action="store_true")
+    s.set_defaults(func=cmd_quick)
+
     s = sub.add_parser("probe", help="严格测试：实体区分 / 逻辑关系 / 数学知识组织 + 回归样本复测（逐环节打分）")
     s.add_argument("--run", default="runs/PO-1max")
     s.add_argument("--store", default="eio_data/store.db")
@@ -640,7 +752,8 @@ def menu():
               " 5) 自我演化（抓→存→训）   6) 生成输出   7) 训练报告   8) 篡改实验报告   9) 知识库\n"
               " b) 本地爬虫：把硬盘资料编进知识库   c) 问它（不会就先翻硬盘 / 上网学）\n"
               " d) 聚合搜索（Bing 首选，用本机网络）   e) 推理（自己拼→篡改→找原因）   f) 视角推理（价值 vs 风险）\n"
-              " a) 启动 API   0) 退出")
+              " g) 一键训练（资料文件夹→知识库→训练→测试）   h) 思考（PO-1max 五部分架构）\n"
+              " p) 参数量   u) 检查更新   a) 启动 API   0) 退出")
         ch = input("选择 > ").strip()
         try:
             if ch == "1":
@@ -703,6 +816,21 @@ def menu():
                 b = input("B 的视角（回车=风险）> ").strip() or "风险"
                 q = input("先去搜什么？（回车=不搜）> ").strip()
                 cmd_aspects(p.parse_args(["aspects", "-t", t, "--a", a, "--b", b] + (["--query", q] if q else [])))
+            elif ch == "g":
+                r = input("资料文件夹（可空格分隔多个，回车=只用已有知识库）> ").strip()
+                g = input("代数（回车=20）> ").strip() or "20"
+                m = input("同时练数学推理？(y/N) > ").strip().lower() == "y"
+                argv = ["quick", "--generations", g] + sum((["--roots", x] for x in r.split()), []) + (["--math"] if m else [])
+                cmd_quick(p.parse_args(argv))
+            elif ch == "h":
+                q = input("问题 > ").strip()
+                t = input("关键实体（如 Claude，回车=自动）> ").strip()
+                w = input("知识不够时上网补？(y/N) > ").strip().lower() == "y"
+                cmd_think(p.parse_args(["think", q] + (["--term", t] if t else []) + (["--web"] if w else [])))
+            elif ch == "p":
+                cmd_params(p.parse_args(["params"]))
+            elif ch == "u":
+                cmd_update(p.parse_args(["update"]))
             elif ch == "9":
                 cmd_store(p.parse_args(["store", "--show", "5"]))
             elif ch == "0":
@@ -720,6 +848,9 @@ def main(argv=None):
     if not argv:
         menu()
         return
+    if len(argv) >= 1 and all(os.path.isdir(a) for a in argv) and argv[0] not in ("init",):
+        # 把文件夹拖到 E-IO.exe 上 = 一键训练
+        argv = ["quick"] + sum((["--roots", a] for a in argv), [])
     args = build_parser().parse_args(argv)
     if not getattr(args, "func", None):
         build_parser().print_help()

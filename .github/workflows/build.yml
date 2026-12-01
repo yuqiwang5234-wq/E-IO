@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install numpy pyinstaller
-      - run: python -m PyInstaller --onefile --console --name E-IO --add-data "models/demo${{ runner.os == 'Windows' && ';' || ':' }}models/demo" eio_main.py
+      - run: python -m PyInstaller --onefile --console --name E-IO --add-data "models/demo${{ runner.os == 'Windows' && ';' || ':' }}models/demo" --add-data "tests/regression${{ runner.os == 'Windows' && ';' || ':' }}tests/regression" eio_main.py
       - name: Smoke test
         shell: bash
         run: |
@@ -40,6 +40,31 @@ jobs:
           ./E-IO store --add 视角 "AI的价值在于帮助人类提高效率。" "AI的价值观要和人类一致。" "人们讨论AI的价值和意义。" "AI未来可能带来失控风险。" "风险在于将来可能造成损失。" "AI的风险可能威胁人类的价值。"
           ./E-IO aspects -t 视角
           ./E-IO teacher --help
+          cp -r ../models/PO-1max runs_po1 && ./E-IO params --run runs_po1
+          ./E-IO think "25减13等于多少" --run runs_po1
+          ./E-IO probe --run runs_po1 --no-web
+          ./E-IO quick --roots notes --out runs/q --generations 2 --gen-epochs 2 --no-probe
+          ./E-IO update --check || true
+      - name: Bundle zip (exe + model + one-click scripts)
+        shell: bash
+        run: |
+          mkdir -p bundle/models
+          cp dist/E-IO* bundle/
+          cp -r models/PO-1max bundle/models/
+          cp README.md bundle/
+          if [ "$RUNNER_OS" = "Windows" ]; then cp "packaging/一键训练.bat" "packaging/更新.bat" bundle/; else cp "packaging/一键训练.sh" bundle/; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: E-IO-bundle-${{ matrix.os }}
+          path: bundle/
+      - name: Linux zip
+        if: runner.os == 'Linux'
+        run: cd bundle && zip -qr ../E-IO-Linux.zip .
+      - name: Attach Linux zip
+        if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: E-IO-Linux.zip
       - uses: actions/upload-artifact@v4
         with:
           name: E-IO-${{ matrix.os }}
@@ -62,15 +87,12 @@ jobs:
           copy studio\build\Release\E-IO-Studio.exe .
       - uses: actions/download-artifact@v4
         with:
-          name: E-IO-windows-latest
-          path: eio-win
+          name: E-IO-bundle-windows-latest
+          path: bundle
       - name: Bundle
         shell: pwsh
         run: |
-          New-Item -ItemType Directory bundle | Out-Null
           Copy-Item E-IO-Studio.exe bundle/
-          Copy-Item eio-win/E-IO.exe bundle/
-          Copy-Item README.md bundle/
           Compress-Archive -Path bundle/* -DestinationPath E-IO-Windows.zip
       - uses: actions/upload-artifact@v4
         with:

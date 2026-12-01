@@ -199,10 +199,12 @@ def organize(q, qt, ev, rels, want, term, materials):
         notyet = [i for i, e in enumerate(ev, 1) if e["status"].startswith("未")]
         L.append("已确定的：" + ("依据 " + "、".join(map(str, done)) if done else "依据里没有标明已被证明的内容"))
         L.append("未证明 / 只是声称的：" + ("依据 " + "、".join(map(str, notyet)) if notyet else "依据里没有"))
-        core = max(ev, key=lambda e: (bool(re.search(r"是关于|断言|是指|是.{0,12}的猜想|是.{0,10}问题", e["text"])), e["rel"]))
+        core = max(ev, key=lambda e: (e["status"] == "事实/定义",
+                                      bool(re.search(r"是关于|断言|是指|是.{0,12}的猜想|是.{0,10}问题", e["text"])), e.get("rel", 0)))
         claimed = [i for i, e in enumerate(ev, 1) if e["status"].startswith("未证实")]
         L.append(f"结论：按资料，最核心的一句是「{core['text']}」。"
-                 + ("依据里它本身被标为未证明。" if notyet else "")
+                 + (f"其中依据 {'、'.join(map(str, done))} 是已证明的结果，" if done else "")
+                 + (f"依据 {'、'.join(map(str, notyet))} 属于还没证明的部分。" if notyet else "")
                  + (f"依据 {'、'.join(map(str, claimed))} 里的\"证明\"只是声称。" if claimed else ""))
         if qt == "看法":
             L.append("说明：E-IO 没有自己的立场，以上只是把资料里的完整句子按\"已证明 / 未证明\"分好类。")

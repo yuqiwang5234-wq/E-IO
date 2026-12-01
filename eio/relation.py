@@ -45,10 +45,10 @@ def classify(a, b):
     joined = (a or "") + "｜" + (b or "")
     for rel in ("条件", "因果", "对比", "解释"):
         m = re.search(CONNECTIVES[rel], b or "") or (re.search(CONNECTIVES[rel], a or "") if rel != "解释" else None)
-        if m and cos(a, b) >= 0.05:
+        if m and cos(grams(a, (2,)), grams(b, (2,))) >= 0.03:
             return rel, f"连接词「{m.group(0)}」"
-    s = cos(a, b)
-    if s < 0.08:
+    s = cos(grams(a, (2,)), grams(b, (2,)))
+    if s < 0.03:
         return "无关", f"几乎没有共同内容（相似度 {s:.2f}）"
     return "相关", f"有共同内容但没有明确连接词（相似度 {s:.2f}）"
 

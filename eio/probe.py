@@ -25,6 +25,9 @@ TESTS = [
 
 
 def _here():
+    import sys
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
