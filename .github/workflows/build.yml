@@ -44,6 +44,9 @@ jobs:
           ./E-IO think "25减13等于多少" --run runs_po1
           ./E-IO probe --run runs_po1 --no-web
           ./E-IO quick --roots notes --out runs/q --generations 2 --gen-epochs 2 --no-probe
+          ./E-IO neuro --run runs/q --mb 16 --epochs 1 --time-limit 40
+          ./E-IO think "台风天能出门吗" --run runs/q
+          ./E-IO params --run runs/q
           ./E-IO update --check || true
       - name: Bundle zip (exe + model + one-click scripts)
         shell: bash

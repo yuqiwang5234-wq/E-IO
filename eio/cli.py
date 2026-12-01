@@ -316,6 +316,21 @@ def cmd_think(args):
         print("完整思考过程：", tr["trace_file"])
 
 
+def cmd_neuro(args):
+    from .neuro import train
+    from .store import Store
+    st = Store(args.store)
+    try:
+        nc = train(st, os.path.join(args.run, "neuro"), mb=args.mb, H=args.hidden, epochs=args.epochs,
+                   time_limit=args.time_limit)
+    finally:
+        st.close()
+    ex = nc.stats.get("exam", {})
+    print("[神经元] 考试（留出的句子，从没练过）：")
+    for k, v in ex.items():
+        print(f"  {k}：{v}")
+
+
 def cmd_params(args):
     from .params import count, human
     r = count(args.run)
@@ -325,7 +340,12 @@ def cmd_params(args):
     for a in r["agents"]:
         print(f"  {a['agent']}：词组 {a['vocab']}，类型 {a['categories']}，参数容量 {human(a['capacity'])}，"
               f"真正练到的 {human(a['trained'])}（{a['share']:.1%}）")
-    print(f"[E-IO] {args.run}：参数容量合计 {human(r['capacity'])}（{r['capacity']:,}），真正练到的 {human(r['trained'])}（{r['trained']:,}）")
+    nj = os.path.join(args.run, "neuro", "neuro.json")
+    if os.path.exists(nj):
+        with open(nj, encoding="utf-8") as f:
+            n = json.load(f)
+        print(f"  内存神经元：{n['mb']}MB，{human(n['params'])} 个参数（输入 {n['D']:,} × 隐藏 {n['H']} + 3×{n['H']}²），练过的输入行 {n['trained_rows']:,}；知识在硬盘，不占这块")
+    print(f"[E-IO] {args.run}：智能体参数容量合计 {human(r['capacity'])}（{r['capacity']:,}），真正练到的 {human(r['trained'])}（{r['trained']:,}）")
     print("       参数量由词组数决定（每个智能体 ≈ 2 × 词组数²），CPU 只决定练得多快，不决定模型多大。")
 
 
@@ -366,6 +386,9 @@ def cmd_quick(args):
           store_path=args.store if topics else None, resume=resume,
           generations=args.generations, gen_epochs=args.gen_epochs, cpu=args.cpu,
           tools=("math",) if args.math else None, save_every=5)
+    if not args.no_neuro and topics:
+        print("[2b] 内存神经元：从硬盘知识学调用 / 拼接 / 评估")
+        cmd_neuro(argparse.Namespace(run=args.out, store=args.store, mb=args.mb, hidden=256, epochs=2, time_limit=None))
     print("[3/4] 参数量：")
     cmd_params(argparse.Namespace(run=args.out))
     if not args.no_probe:
@@ -656,6 +679,15 @@ def build_parser():
     s.add_argument("--rounds", type=int, default=8, help="前额区和评估器最多来回几轮")
     s.set_defaults(func=cmd_think)
 
+    s = sub.add_parser("neuro", help="训练内存神经元（调用 / 拼接 / 评估），知识留在硬盘")
+    s.add_argument("--run", default=os.path.join("models", "PO-1max"))
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--mb", type=int, default=400, help="神经元占多少内存（MB）")
+    s.add_argument("--hidden", type=int, default=256)
+    s.add_argument("--epochs", type=int, default=3)
+    s.add_argument("--time-limit", type=float, default=None, help="最多练几秒")
+    s.set_defaults(func=cmd_neuro)
+
     s = sub.add_parser("params", help="模型有多少参数（容量 / 真正练到的）")
     s.add_argument("--run", default=os.path.join("models", "PO-1max"))
     s.set_defaults(func=cmd_params)
@@ -677,6 +709,8 @@ def build_parser():
     s.add_argument("--store", default=DEF_STORE)
     s.add_argument("--max-files", type=int, default=5000)
     s.add_argument("--no-probe", action="store_true")
+    s.add_argument("--no-neuro", action="store_true", help="不练内存神经元")
+    s.add_argument("--mb", type=int, default=400, help="内存神经元大小（MB）")
     s.set_defaults(func=cmd_quick)
 
     s = sub.add_parser("probe", help="严格测试：实体区分 / 逻辑关系 / 数学知识组织 + 回归样本复测（逐环节打分）")

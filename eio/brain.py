@@ -43,7 +43,26 @@ def gather_input(q, store=None, run_dir=None, roots=None, web=False, topic=None,
             rep = fill_gap(store, topic or (term or q[:6]), q, roots=roots, web=web, log=lambda *a: None)
             inp["fill"] = {k: rep.get(k) for k in ("before", "local", "web", "after")}
         inp["knowledge"], _ = answer.candidates(store, q, term)
+        core = None
+        if run_dir:
+            from .neuro import DiskKnowledge, load_core
+            core = load_core(run_dir)
+        if core is not None:
+            # 硬盘调用：索引先粗选 80 句，内存里的调用神经元再挑 40 句
+            from .neuro import DiskKnowledge
+            dk = DiskKnowledge(store)
+            dk.sync(log=lambda *a: None)
+            hits = dk.search(q, k=80, terms=[term] + keywords(q) if term else None)
+            if hits:
+                sc = core.score("A", q, [h["text"] for h in hits])
+                hits = [h for _, h in sorted(zip(sc, hits), key=lambda x: -x[0])][:40]
+            have = {k["text"] for k in inp["knowledge"]}
+            add = [dict(text=h["text"], topic=h["topic"], source=f"硬盘·{h['topic']}") for h in hits if h["text"] not in have]
+            inp["knowledge"] += add
+            inp["disk_recall"] = dict(indexed=dk.count(), recalled=len(hits), new=len(add))
     if run_dir:
+        from .neuro import load_core
+        inp["core"] = load_core(run_dir)
         # 已有经验 1：以前想过的相似问题（traces）
         for p in sorted(glob.glob(os.path.join(run_dir, "traces", "*.json")))[-200:]:
             try:
@@ -87,8 +106,16 @@ def encode(inp, term=None):
         t, conf, cues = entity.type_of(k["text"], term)
         units.append(dict(k, etype=t, cues=cues, complete=answer.is_complete(k["text"]) or k["topic"] == "材料",
                           status=answer.status_of(k["text"], term), vec=relation.grams(k["text"])))
-    return dict(question=q, qtype=answer.qtype(q), keywords=kws, term=term, target=want, target_why=why,
-                qvec=relation.grams(q + " " + " ".join(kws)), units=units)
+    enc = dict(question=q, qtype=answer.qtype(q), keywords=kws, term=term, target=want, target_why=why,
+               qvec=relation.grams(q + " " + " ".join(kws)), units=units, core=inp.get("core"))
+    core = inp.get("core")
+    if core is not None and units:
+        import numpy as np
+        v = core.score("V", (term or "") + " " + q, [u["text"] for u in units])
+        z = (v - v.mean()) / (v.std() + 1e-9)
+        for u, zz in zip(units, z):
+            u["nv"] = float(zz)       # 评估神经元给每句的分（相对）
+    return enc
 
 
 # ───────────────────────── EVALUATOR ─────────────────────────
@@ -129,9 +156,14 @@ def evaluate(cand, enc):
         if have < 3:
             why.append("缺少" + "、".join(n for n, ok in (("定义", "事实/定义" in sts), ("已证明的", "已证明" in sts),
                                                      ("未证明的", any(x.startswith("未") for x in sts))) if not ok))
+    import math
+    nvs = [u.get("nv") for u in us if u.get("nv") is not None]
+    s_neuro = 1 / (1 + math.exp(-sum(nvs) / len(nvs))) if nvs else None
     sc = dict(相关性=round(min(1.5, s_rel), 3), 合理性=round(s_reason, 3), 逻辑=round(s_logic, 3),
               无矛盾=round(s_contra, 3), 证据支持=round(s_evid, 3), 实体一致=round(s_ent, 3))
-    total = sum(W_EVAL[k] * v for k, v in sc.items()) / sum(W_EVAL.values())
+    if s_neuro is not None:
+        sc["神经评估"] = round(s_neuro, 3)
+    total = sum(W_EVAL.get(k, 0.5) * v for k, v in sc.items()) / sum(W_EVAL.get(k, 0.5) for k in sc)
     total *= s_ent ** 2                 # 实体不一致是硬伤
     total -= 0.03 * max(0, len(us) - 5)   # 太长也扣一点
     return round(total, 4), sc, why
@@ -153,6 +185,14 @@ class Prefrontal:
         out.append(("拼接·按相关性", self._dedup(top)[: self.k]))
         same = [i for i in top if self.enc["units"][i]["etype"] in (self.enc["target"], "未知")]
         out.append(("拼接·同实体", self._dedup(same)[: self.k]))
+        core = self.enc.get("core")
+        if core is not None and top:
+            # 拼接神经元链：从最贴题的一句出发，每步让拼接神经元挑"接下来最该接哪句"
+            chain, pool = [top[0]], [i for i in top[1:]]
+            while pool and len(chain) < self.k:
+                sc = core.score("B", self.enc["units"][chain[-1]]["text"], [self.enc["units"][i]["text"] for i in pool])
+                chain.append(pool.pop(int(sc.argmax())))
+            out.append(("拼接·神经元链", self._dedup(chain)))
         if self.memory:
             best = list(self.memory[0][1])
             out.append(("拼接·重排", sorted(best, key=lambda i: (self.enc["units"][i]["status"] != "事实/定义", -relation.cos(self.enc["qvec"], self.enc["units"][i]["vec"])))))
@@ -215,7 +255,10 @@ def think(q, store=None, run_dir=None, roots=None, web=False, topic=None, materi
     # INPUT
     inp = gather_input(q, store, run_dir, roots, web, topic, materials, term, log)
     trace["1_INPUT"] = dict(knowledge=len(inp["knowledge"]), experience=inp["experience"],
-                            agent_outputs=inp["agent_outputs"], fill=inp.get("fill"), knowledge_sample=inp["knowledge"][:20])
+                            agent_outputs=inp["agent_outputs"], fill=inp.get("fill"), knowledge_sample=inp["knowledge"][:20],
+                            disk_recall=inp.get("disk_recall"),
+                            neurons=(dict(mb=inp["core"].mb, params=inp["core"].params, mix=inp["core"].mix)
+                                     if inp.get("core") is not None else None))
     # ENCODER
     enc = encode(inp, term)
     trace["2_ENCODER"] = dict(qtype=enc["qtype"], keywords=enc["keywords"], term=enc["term"], target=enc["target"],
