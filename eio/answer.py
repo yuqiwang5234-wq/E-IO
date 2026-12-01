@@ -24,6 +24,7 @@ QTYPES = [
     ("是否同一", r"同一个|同一实体|是不是同一"),
     ("怎么办", r"怎么办|如何应对|怎么处理|该怎么"),
     ("看法", r"怎么想|怎么看|如何评价|看法|观点|你认为"),
+    ("是否", r"能.{0,8}吗|可以.{0,8}吗|会不会|是不是|能不能|可不可以|要不要|该不该|.吗[？?]?$"),
     ("说明", r"说明|解释|核心内容|是什么|什么是|介绍"),
     ("计算", r"等于多少|多少|几个|解方程|下一个是几"),
 ]
@@ -46,9 +47,10 @@ def is_complete(s):
         return False
     if re.search(FRAGMENT, s):
         return False
-    if len(s) < 12 and not re.search(PREDICATE, s):
+    ends = bool(re.search(r"[。！？!?]$", s))
+    if len(s) < 12 and not re.search(PREDICATE, s) and not ends:
         return False   # 像标题（"证明黎曼猜想的尝试"），不是完整的话
-    if not re.search(PREDICATE, s):
+    if not re.search(PREDICATE, s) and not (ends and re.search(r"要|应|需|能|会|可以|注意|不|别|让|使|在|有", s)):
         return False
     if not re.search(r"[。！？；;!?]$", s) and len(s) < 16:
         return False   # 没有句末标点又很短，多半是标题
@@ -185,7 +187,7 @@ def structure_score(ans, qt):
 
 
 def organize(q, qt, ev, rels, want, term, materials):
-    L = [f"问题要求：{ {'看法': '说出对它的看法', '说明': '说明它的核心内容', '怎么办': '给出应对办法', '能否推出': '判断能否推出', '是否同一': '判断是不是同一个实体', '计算': '算出结果'}.get(qt, qt)}"
+    L = [f"问题要求：{ {'看法': '说出对它的看法', '是否': '回答能不能 / 是不是', '说明': '说明它的核心内容', '怎么办': '给出应对办法', '能否推出': '判断能否推出', '是否同一': '判断是不是同一个实体', '计算': '算出结果'}.get(qt, qt)}"
          + (f"（「{term}」按「{want}」理解）" if term and want != "未知" else "")]
     if not ev:
         L.append("依据：知识库里没有找到和这个问题直接相关的完整句子。")
@@ -221,6 +223,24 @@ def organize(q, qt, ev, rels, want, term, materials):
                      + ("；对问题里假设的情况本身，不知道。" if missing else "。"))
         else:
             L.append("结论：不知道。资料只介绍了它是什么，没有讲遇到这种情况该怎么办。")
+    elif qt == "是否":
+        acts = [w for w in keywords(q) if 2 <= len(w) <= 4 and w != term and not (term and w in term)]
+        neg, pos = [], []
+        for i, e in enumerate(ev, 1):
+            for w in acts:
+                k = e["text"].find(w)
+                if k < 0:
+                    continue
+                before = e["text"][max(0, k - 6):k]
+                (neg if re.search(r"不要|别|不能|不可|禁止|避免|尽量不|不宜|不应", before) else pos).append(i)
+        if neg and not pos:
+            L.append(f"结论：最好不要。依据 {'、'.join(map(str, sorted(set(neg))))} 明确这样说。")
+        elif pos and not neg:
+            L.append(f"结论：可以。见依据 {'、'.join(map(str, sorted(set(pos))))}。")
+        elif pos and neg:
+            L.append(f"结论：资料说法不一（依据 {'、'.join(map(str, sorted(set(neg))))} 说不要，依据 {'、'.join(map(str, sorted(set(pos))))} 没反对），要看具体情况。")
+        else:
+            L.append("结论：不知道。资料里没有直接回答「能不能」，只有相关内容。")
     else:
         L.append(f"结论：见依据 1。")
     bad = [r for r in rels if r["rel"] == "无关"]

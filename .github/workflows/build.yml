@@ -44,6 +44,8 @@ jobs:
           ./E-IO think "25减13等于多少" --run runs_po1
           ./E-IO probe --run runs_po1 --no-web
           ./E-IO quick --roots notes --out runs/q --generations 2 --gen-epochs 2 --no-probe
+          python -c "import random;r=random.Random(1);w=['台风','暴雨','高温','寒潮','大风'];a=['来临前','期间','过后'];b=['要关好门窗','尽量不要出门','注意积水','远离广告牌','储备饮用水','检查电线','留意天气预报','照顾老人和孩子'];open('notes/typhoon/b.txt','w',encoding='utf-8').write(''.join(f'{x}{y}{z}。' + chr(10) for x in w for y in a for z in r.sample(b,3)))"
+          ./E-IO local --roots notes
           ./E-IO neuro --run runs/q --mb 16 --epochs 1 --time-limit 40
           ./E-IO think "台风天能出门吗" --run runs/q
           ./E-IO params --run runs/q

@@ -388,7 +388,10 @@ def cmd_quick(args):
           tools=("math",) if args.math else None, save_every=5)
     if not args.no_neuro and topics:
         print("[2b] 内存神经元：从硬盘知识学调用 / 拼接 / 评估")
-        cmd_neuro(argparse.Namespace(run=args.out, store=args.store, mb=args.mb, hidden=256, epochs=2, time_limit=None))
+        try:
+            cmd_neuro(argparse.Namespace(run=args.out, store=args.store, mb=args.mb, hidden=256, epochs=2, time_limit=None))
+        except SystemExit as e:
+            print(e if e.code not in (None, 0) else "", "（跳过神经元，先接着用字面方法）")
     print("[3/4] 参数量：")
     cmd_params(argparse.Namespace(run=args.out))
     if not args.no_probe:
