@@ -2,7 +2,7 @@
 然后记录"篡改后发生了什么"（得分变高还是变低）。"""
 
 
-OPS = ("改字", "删字", "叠字", "换位", "插入随机", "嫁接", "倒序")
+OPS = ("改字", "删字", "叠字", "换位", "插入随机", "嫁接", "倒序", "加字")
 
 
 def mutate(units, rate, rng, charset, vocab):
@@ -32,6 +32,9 @@ def mutate(units, rate, rng, charset, vocab):
             elif op == "嫁接":
                 v = vocab[int(rng.integers(2, len(vocab)))]
                 out[i] = u[: max(1, len(u) // 2)] + v[len(v) // 2:]
+            elif op == "加字":   # 允许加入别的字（不限于原来的字）
+                j = int(rng.integers(len(u) + 1))
+                out[i] = u[:j] + charset[int(rng.integers(len(charset)))] + u[j:]
             elif op == "倒序" and len(u) > 1:
                 out[i] = u[::-1]
             else:

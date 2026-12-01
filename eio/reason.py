@@ -1,0 +1,237 @@
+"""推理：看别人怎么说（比如别人怎么评价 Claude）→ 自己拼 → 自己篡改（允许加入别的字）
+→ 和原句配比 → 自己找原因：为什么同一种语言、字差不多，意思却开始不一样了。
+
+每个例子的推理链：
+ ① 原句（别人的说法）与它的褒贬
+ ② 我拼的：和原句比字面 / 意思
+ ③ 篡改后：字面变了多少、意思掉了多少
+ ④ 找原因：把每一处改动单独撤回，看意思回升多少 → 回升最多的那一处就是"罪魁"
+ ⑤ 结论：这一处属于什么（否定词 / 褒贬词 / 转折词 / 内容词），记进硬盘
+
+推理会演化：每次找出的"敏感字"记进知识库 drift 表，意思模型下次给它更高权重，
+所以推理越多，它对"改一个字意思就变"越敏感；结论按累计统计重新排。
+"""
+import difflib
+import json
+import os
+import re
+
+import numpy as np
+
+from .meaning import CONTRAST, NEGATORS, Meaning, surface
+from .mutate import mutate
+from .text import units, join
+
+_CJK = re.compile(r"[\u3400-\u9fff]")
+
+
+def kind_of(op, a, b, mm):
+    """判断这一处改动属于哪类，返回 (类型, 关键字, 说明)。"""
+    tag, i1, i2, j1, j2 = op
+    x, y = a[i1:i2], b[j1:j2]
+    for n in NEGATORS:
+        if n in y and n not in x:
+            return "否定词", n, f"加进来的「{n}」是否定词，把后面的意思反过来了"
+        if n in x and n not in y:
+            return "否定词", n, f"原来的否定词「{n}」没了，意思反过来了"
+    for c in CONTRAST:
+        if c in x or c in y:
+            return "转折词", c, f"「{c}」是转折，重点挪到了另一半句"
+    ctx_a, ctx_b = a[max(0, i1 - 2):i2 + 2], b[max(0, j1 - 2):j2 + 2]
+    strong = lambda w: abs(mm.pol.get(w, 0)) >= 0.45
+    for w in sorted(mm.pol, key=len, reverse=True):
+        if strong(w) and w in ctx_a and w not in ctx_b:
+            return "褒贬词", w, f"把带{'褒' if mm.pol[w] > 0 else '贬'}义的「{w}」弄坏了，态度跟着变"
+        if strong(w) and w in ctx_b and w not in ctx_a:
+            return "褒贬词", w, f"加进来的「{w}」带{'褒' if mm.pol[w] > 0 else '贬'}义，态度跟着变"
+    tok = y or x
+    return "内容词", tok, f"「{tok}」是内容词，换了它说的事就偏了"
+
+
+def _ops(a, b):
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return [op for op in sm.get_opcodes() if op[0] != "equal"]
+
+
+def _apply_except(a, b, ops, skip):
+    """从 a 出发应用除第 skip 个以外的所有改动（= 只撤回那一处）。"""
+    out, last = [], 0
+    for k, (tag, i1, i2, j1, j2) in enumerate(ops):
+        out.append(a[last:i1])
+        out.append(a[i1:i2] if k == skip else b[j1:j2])
+        last = i2
+    out.append(a[last:])
+    return "".join(out)
+
+
+def describe(op, a, b):
+    tag, i1, i2, j1, j2 = op
+    x, y = a[i1:i2], b[j1:j2]
+    if tag == "replace":
+        return f"把「{x}」改成「{y}」", y or x
+    if tag == "insert":
+        return f"加了「{y}」", y
+    return f"删了「{x}」", x
+
+
+class Reasoner:
+    def __init__(self, store, topic, run=None, chunk=2, jieba=False, embed=None, log=print):
+        self.store, self.topic, self.run, self.log = store, topic, run, log
+        self.chunk, self.jieba = chunk, jieba
+        sents = [r[1] for r in store.sentences(topic)]
+        others = [r[1] for t in store.topics() if t != topic for r in store.sentences(t, limit=500)]
+        self.mm = Meaning(sents + others, embed=embed)
+        for d in store.drift(topic):  # 以前推理学到的敏感度
+            self.mm.weight[d["token"]] = min(3.0, 1 + 3 * max(0.0, d["drop"]))
+        self.sents = sents
+        # 篡改可以加入"别的字"：从所有知识里按出现频率抽（常用字、常用词组更容易被加进来）
+        from collections import Counter
+        cc = Counter(c for s in sents + others for c in s if _CJK.match(c))
+        self.charset = [c for c, k in cc.most_common(1500) for _ in range(min(k, 40))] or list("的了是不")
+        uc = Counter(u for s in sents[:1500] for u in units(s, chunk, jieba) if _CJK.search(u))
+        self.vocab = ["<s>", "</s>"] + [u for u, k in uc.most_common(3000) for _ in range(min(k, 20))]
+        self.rng = np.random.default_rng(7)
+
+    def pick(self, n, must=None):
+        cand = []
+        for s in self.sents:
+            if not (8 <= len(s) <= 45) or len(_CJK.findall(s)) < len(s) * 0.4:
+                continue
+            if must and not any(m.lower() in s.lower() for m in must):
+                continue
+            p, _ = self.mm.polarity(s)
+            cand.append((abs(p), s))
+        cand.sort(key=lambda x: -x[0])  # 优先选有态度（褒贬明显）的评价句
+        return [s for _, s in cand[:n]]
+
+    def self_assemble(self, orig, extra=40):
+        """按意思自拼：候选词组 = 原句的词组 + 知识库里相关句子的词组；
+        一次加一个，挑让"和原句意思更像"涨得最多的那个，涨不动就停。"""
+        own_units = units(orig, self.chunk, self.jieba)
+        rel = self.store.search([u for u in own_units if len(u) >= 2][:6], topic=self.topic, limit=20)
+        pool = list(dict.fromkeys(own_units + [u for r in rel for u in units(r[1] if isinstance(r, (list, tuple)) else str(r), self.chunk, self.jieba)][:extra]))
+        seq, best = [], 0.0
+        for _ in range(len(own_units) + 2):
+            cand = None
+            for u in pool:
+                if u in seq:
+                    continue
+                # 只试两种位置：接在后面，或按它在原句里的位置插进去
+                pos = len(seq)
+                if u in own_units:
+                    k = own_units.index(u)
+                    pos = sum(1 for x in seq if x in own_units and own_units.index(x) < k)
+                t = seq[:pos] + [u] + seq[pos:]
+                sc = self.mm.sim(orig, join(t)) - 0.01 * len(t)
+                if cand is None or sc > cand[0]:
+                    cand = (sc, t)
+            if not cand or cand[0] <= best + 0.003:
+                break
+            best, seq = cand
+        return join(seq) or orig
+
+    def assemble(self, orig):
+        """① 自己拼：先让训练好的智能体以原句为题拼；拼得意思太远（<0.6）或太短就改用"按意思自拼"。"""
+        if self.run and os.path.exists(os.path.join(self.run, "meta.json")):
+            try:
+                from .trainer import generate
+                r = generate(self.run, self.topic, orig, n=1, ref=orig, mutate_rate=0.0)
+                if r and r[0]["text"] and self.mm.sim(orig, r[0]["text"]) >= 0.6 and len(r[0]["text"]) >= 0.4 * len(orig):
+                    return r[0]["text"], r[0]["agent"]
+            except SystemExit:
+                pass
+            except Exception:
+                pass
+        return self.self_assemble(orig), "按意思自拼"
+
+    def one(self, orig, variants=24, rate=0.3, learn=True):
+        own, agent = self.assemble(orig)
+        base = self.mm.compare(orig, own)
+        tries = []
+        for _ in range(variants):
+            mus, used = mutate(units(own, self.chunk, self.jieba), rate, self.rng, self.charset, self.vocab)
+            v = join(mus)
+            if not v or v == own:
+                continue
+            c = self.mm.compare(orig, v)
+            c.update(text=v, ops=used, change=1 - surface(own, v), drop=base["meaning"] - c["meaning"])
+            tries.append(c)
+        if not tries:
+            return None
+        worst = max(tries, key=lambda c: c["drop"] - c["change"])  # 改得少、意思掉得多 = 最值得推理
+        ops = _ops(own, worst["text"])
+        blame = []
+        for k, op in enumerate(ops):
+            back = _apply_except(own, worst["text"], ops, k)
+            rec = self.mm.sim(orig, back) - worst["meaning"]
+            desc, _ = describe(op, own, worst["text"])
+            kind, tok, note = kind_of(op, own, worst["text"], self.mm)
+            blame.append(dict(desc=desc, token=tok, kind=kind, note=note, recover=rec))
+        blame.sort(key=lambda b: -b["recover"])
+        top = blame[0] if blame else None
+        flip = base["pol_orig"] * worst["pol_new"] < 0 and abs(base["pol_orig"] - worst["pol_new"]) > 0.4
+        same_lang = worst["change"] <= 0.3
+        if worst["drop"] > 0.12 and same_lang:
+            verdict = "字面几乎一样，意思开始不一样了"
+        elif worst["drop"] > 0.12:
+            verdict = "改得多，意思也跑了"
+        elif worst["change"] > 0.3:
+            verdict = "换了说法，意思基本没变"
+        else:
+            verdict = "小改动，意思没变"
+        kind = top["kind"] if top else ""
+        why = []
+        if top and top["recover"] > 0.02:
+            why.append(f"主要是{top['desc']}：单独撤回这一处，意思能回升 {top['recover']:.2f}")
+            why.append(top["note"])
+        if flip:
+            why.append(f"褒贬从 {base['pol_orig']:+.2f} 变成 {worst['pol_new']:+.2f}，态度反了")
+        if not why:
+            why.append("没有哪一处单独起决定作用，是多处小改动叠起来的")
+        if learn and top and top["recover"] > 0.02:
+            self.store.drift_add(self.topic, top["token"], top["recover"], flip, kind)
+            self.mm.weight[top["token"]] = min(3.0, self.mm.weight[top["token"]] + top["recover"])
+        return dict(orig=orig, own=own, agent=agent, own_surface=base["surface"], own_meaning=base["meaning"],
+                    pol_orig=base["pol_orig"], tampered=worst["text"], ops=worst["ops"],
+                    change=worst["change"], meaning_after=worst["meaning"], drop=worst["drop"],
+                    pol_new=worst["pol_new"], verdict=verdict, why=why, blame=blame[:3], kind=kind)
+
+    def run_all(self, n=10, must=None, variants=24, rate=0.3, out=None):
+        cases = []
+        for i, s in enumerate(self.pick(n, must), 1):
+            c = self.one(s, variants, rate)
+            if not c:
+                continue
+            cases.append(c)
+            self.log(f"\n[推理 {i}] ① 原句：{c['orig']}   （褒贬 {c['pol_orig']:+.2f}）")
+            self.log(f"         ② 我拼的：{c['own']}   （{c['agent']}；和原句 字面 {c['own_surface']:.2f} · 意思 {c['own_meaning']:.2f}）")
+            self.log(f"         ③ 篡改后：{c['tampered']}   （{'/'.join(c['ops'])}；字面只变了 {c['change']:.0%} · "
+                     f"意思 {c['own_meaning']:.2f}→{c['meaning_after']:.2f}）")
+            self.log(f"         ④ 为什么：{'；'.join(c['why'])}")
+            self.log(f"         ⑤ 判断：{c['verdict']}")
+        self.store.db.commit()
+        concl = self.conclusions()
+        if out:
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            with open(out, "a", encoding="utf-8") as f:
+                for c in cases:
+                    f.write(json.dumps(c, ensure_ascii=False) + "\n")
+        return cases, concl
+
+    def conclusions(self, top=8):
+        """把累计的推理结果总结成规律（会随推理次数演化）。"""
+        rows = [d for d in self.store.drift(self.topic) if d["n"] >= 1]
+        rows.sort(key=lambda d: -(d["drop"] * min(d["n"], 5)))
+        lines = []
+        by_kind = {}
+        for d in rows:
+            by_kind.setdefault(d["kind"], []).append(d)
+        def avg_of(ds):
+            return sum(d["drop"] * d["n"] for d in ds) / max(1, sum(d["n"] for d in ds))
+        for k, ds in sorted(by_kind.items(), key=lambda x: -avg_of(x[1])):  # 最伤意思的类型排前面
+            n = sum(d["n"] for d in ds)
+            avg = sum(d["drop"] * d["n"] for d in ds) / n
+            fl = sum(d["flips"] for d in ds)
+            ex = "、".join(f"「{d['token']}」" for d in ds[:4])
+            lines.append(f"{k}：出事 {n} 次，平均让意思掉 {avg:.2f}，其中 {fl} 次褒贬反了。例如 {ex}")
+        return dict(rules=lines, tokens=rows[:top])

@@ -109,7 +109,7 @@ def cmd_learn(args):
     return rep
 
 
-def ask(run, category, prompt, store_path=DEF_STORE, roots=None, web=True, sources=("wiki",), pages=3,
+def ask(run, category, prompt, store_path=DEF_STORE, roots=None, web=True, sources=("search", "wiki"), pages=3,
         min_hits=20, data="data/train.jsonl", quick_gens=6, quick_epochs=10, n=5, log=print, retrain=True):
     """不够就学：查知识库 → 不够自动补（硬盘 → 网络）→ 用新知识快速续训 → 回答。"""
     from .learn import fill_gap
@@ -133,6 +133,51 @@ def cmd_ask(args):
     print(f"\n题目：[{args.category}] {args.prompt}   （相关知识 {rep['before']} → {rep['after']} 句）")
     for i, r in enumerate(res, 1):
         print(f" {i}. {r['text']}   ({r['agent']} 可读{r['read']:.2f} 贴题{r['topical']:.2f})")
+
+
+def cmd_search(args):
+    from .browse import SearchBrowser
+    from .store import Store
+    st = Store(args.store)
+    SearchBrowser(st, args.topic, engine=args.engine, results=args.results, open_pages=args.open,
+                  delay=args.delay, respect_robots=not args.ignore_robots).run(args.query)
+    st.close()
+
+
+def reason(topic, queries=None, must=None, n=10, variants=24, run="runs/eio", store_path=DEF_STORE,
+           train_first=True, quick_gens=8, quick_epochs=10, data="data/train.jsonl", open_pages=5, log=print):
+    """看别人怎么说 → 自己拼 → 自己篡改（可加别的字）→ 和原句配比 → 找原因 → 记成规律。"""
+    from .reason import Reasoner
+    from .store import Store
+    st = Store(store_path)
+    if queries:
+        from .browse import SearchBrowser
+        SearchBrowser(st, topic, open_pages=open_pages, log=log).run(queries)
+    if not st.sentences(topic):
+        st.close()
+        raise SystemExit(f"[E-IO] 知识库里没有「{topic}」的句子。加 --query 让它先去搜，例如 --query \"Claude 评价\"")
+    st.close()
+    if train_first:
+        from .trainer import train
+        log(f"[E-IO] 先用「{topic}」的说法训练智能体 {quick_gens} 代 × {quick_epochs} 轮，让它学会自己拼 …")
+        train(data if data and os.path.exists(data) else None, None, run, store_path=store_path,
+              resume=os.path.exists(os.path.join(run, "meta.json")), log=log,
+              generations=quick_gens, gen_epochs=quick_epochs, focus={topic: must or [topic]})
+    st = Store(store_path)
+    R = Reasoner(st, topic, run=run, log=log)
+    cases, concl = R.run_all(n=n, must=must, variants=variants, out=os.path.join(run, "reasoning.jsonl"))
+    st.close()
+    return cases, concl
+
+
+def cmd_reason(args):
+    cases, concl = reason(args.topic, args.query, args.must, args.n, args.variants, args.run, args.store,
+                          not args.no_train, args.quick_gens, args.quick_epochs, args.data, args.open)
+    key = sum(1 for c in cases if c["verdict"].startswith("字面几乎一样"))
+    print(f"\n== 推理结论（「{args.topic}」累计）==  这次 {len(cases)} 例里有 {key} 例：同一种语言、字差不多，意思却开始不一样了")
+    for line in concl["rules"]:
+        print("  · " + line)
+    print(f"  推理记录：{os.path.join(args.run, 'reasoning.jsonl')}；敏感字存在知识库 drift 表，下次推理会更敏感。")
 
 
 def cmd_crawl(args):
@@ -279,7 +324,7 @@ def cmd_mutations(args):
 def _add_fill_args(s):
     s.add_argument("--roots", action="append", help="本地爬虫翻哪些硬盘目录（可多次），如 D:\\资料")
     s.add_argument("--no-web", action="store_true", help="只翻硬盘，不上网")
-    s.add_argument("--source", action="append", choices=["wiki", "baike"], help="上网补知识的来源（默认 wiki）")
+    s.add_argument("--source", action="append", choices=["search", "wiki", "baike"], help="上网补知识的来源（默认 search 搜索浏览器 + wiki）")
     s.add_argument("--pages-fill", type=int, default=3, help="每个关键词最多抓几页")
     s.add_argument("--min-hits", type=int, default=20, help="相关句子少于这个数就算'知识不够'")
 
@@ -391,6 +436,32 @@ def build_parser():
     _add_fill_args(s)
     s.set_defaults(func=cmd_ask)
 
+    s = sub.add_parser("search", help="轻量搜索浏览器：用本机网络搜索 → 打开结果页 → 存硬盘")
+    s.add_argument("query", nargs="+", help="要搜的词，可以多个，如 \"Claude 评价\"")
+    s.add_argument("-t", "--topic", required=True, help="存进知识库的哪个类型")
+    s.add_argument("--engine", default="ddg", choices=["ddg", "wiki"])
+    s.add_argument("--results", type=int, default=10, help="每次搜索取几条结果")
+    s.add_argument("--open", type=int, default=5, help="每次搜索打开几个结果页")
+    s.add_argument("--delay", type=float, default=1.0)
+    s.add_argument("--ignore-robots", action="store_true")
+    s.add_argument("--store", default=DEF_STORE)
+    s.set_defaults(func=cmd_search)
+
+    s = sub.add_parser("reason", help="推理：看别人怎么说 → 自己拼 → 篡改 → 和原句配比 → 找出意思为什么变了")
+    s.add_argument("-t", "--topic", required=True, help="知识库类型，如 Claude评价")
+    s.add_argument("--query", action="append", help="先去搜这些词（可多次），如 \"Claude 评价\"")
+    s.add_argument("--must", action="append", help="只挑含这些词的句子，如 Claude")
+    s.add_argument("-n", type=int, default=10, help="推理几个例子")
+    s.add_argument("--variants", type=int, default=24, help="每个例子篡改几次，挑最值得推理的一次")
+    s.add_argument("--open", type=int, default=5, help="搜索时每次打开几个结果页")
+    s.add_argument("--no-train", action="store_true", help="不先训练（直接用现有模型或按词组重拼）")
+    s.add_argument("--quick-gens", type=int, default=8)
+    s.add_argument("--quick-epochs", type=int, default=10)
+    s.add_argument("--run", default="runs/eio")
+    s.add_argument("--data", default="data/train.jsonl")
+    s.add_argument("--store", default=DEF_STORE)
+    s.set_defaults(func=cmd_reason)
+
     s = sub.add_parser("gen", help="生成输出")
     s.add_argument("-c", "--category", required=True)
     s.add_argument("-p", "--prompt", required=True)
@@ -428,7 +499,8 @@ def menu():
     while True:
         print("\n 1) 生成示例数据   2) 训练   3) 不设限训练（随机信息 + 篡改）   4) 爬虫抓取\n"
               " 5) 自我演化（抓→存→训）   6) 生成输出   7) 训练报告   8) 篡改实验报告   9) 知识库\n"
-              " b) 本地爬虫：把硬盘资料编进知识库   c) 问它（不会就先翻硬盘 / 上网学）   a) 启动 API   0) 退出")
+              " b) 本地爬虫：把硬盘资料编进知识库   c) 问它（不会就先翻硬盘 / 上网学）\n"
+              " d) 搜索浏览器（用本机网络搜）   e) 推理（看别人怎么说→自己拼→篡改→找原因）   a) 启动 API   0) 退出")
         ch = input("选择 > ").strip()
         try:
             if ch == "1":
@@ -476,6 +548,15 @@ def menu():
                 r = input("不够时翻哪个硬盘目录？（回车跳过）> ").strip()
                 w = input("硬盘也不够时上网爬？(Y/n) > ").strip().lower()
                 cmd_ask(p.parse_args(["ask", "-c", c, "-p", q] + (["--roots", r] if r else []) + (["--no-web"] if w == "n" else [])))
+            elif ch == "d":
+                q = input("搜什么（如 Claude 评价）> ").strip()
+                t = input("存进哪个类型（回车=搜索词）> ").strip() or q.replace(" ", "")
+                cmd_search(p.parse_args(["search", q, "-t", t]))
+            elif ch == "e":
+                t = input("类型（如 Claude评价）> ").strip()
+                q = input("先去搜什么？（回车=不搜，用已有知识）> ").strip()
+                m = input("只看含哪个词的句子？（如 Claude，回车=不限）> ").strip()
+                cmd_reason(p.parse_args(["reason", "-t", t] + (["--query", q] if q else []) + (["--must", m] if m else [])))
             elif ch == "9":
                 cmd_store(p.parse_args(["store", "--show", "5"]))
             elif ch == "0":

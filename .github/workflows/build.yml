@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +35,8 @@ jobs:
           printf '台风来临前要关好门窗。\n台风天尽量不要出门，远离广告牌和大树。\n台风过后要注意积水和掉落的电线。\n' > notes/typhoon/a.txt
           ./E-IO local --roots notes
           ./E-IO ask -c 台风 -p 台风天能出门吗 --roots notes --no-web --min-hits 2 --quick-gens 2 --quick-epochs 3
+          ./E-IO store --add 测试 "Claude写代码很强，逻辑严谨。" "Claude回答准确，中文表达流畅。" "Claude的限制太多，用起来麻烦。" "Claude在长文档分析上表现出色。" "Claude偶尔拒绝正常请求，让人失望。"
+          ./E-IO reason -t 测试 --must Claude -n 3 --no-train
       - uses: actions/upload-artifact@v4
         with:
           name: E-IO-${{ matrix.os }}

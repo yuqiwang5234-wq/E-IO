@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS files(
   path TEXT PRIMARY KEY, mtime REAL, size INTEGER, topic TEXT, doc_id INTEGER, n INTEGER, indexed_at REAL);
 CREATE TABLE IF NOT EXISTS cache(
   id INTEGER PRIMARY KEY, topic TEXT, text TEXT, origin TEXT, expires REAL, UNIQUE(topic, text));
+CREATE TABLE IF NOT EXISTS drift(
+  topic TEXT, token TEXT, n INTEGER, drop_sum REAL, flips INTEGER, kind TEXT, PRIMARY KEY(topic, token));
 CREATE INDEX IF NOT EXISTS idx_sent_topic ON sentences(topic);
 CREATE INDEX IF NOT EXISTS idx_cache_topic ON cache(topic);
 """
@@ -62,6 +64,17 @@ class Store:
     def mark(self, topic, url, status):
         self.db.execute("UPDATE frontier SET status=? WHERE topic=? AND url=?", (status, topic, url))
         self.db.commit()
+
+    # ---- 推理记下的"敏感字"：改了它意思就变 ----
+    def drift_add(self, topic, token, drop, flip, kind):
+        self.db.execute("INSERT INTO drift VALUES(?,?,1,?,?,?) ON CONFLICT(topic,token) DO UPDATE SET "
+                        "n=n+1, drop_sum=drop_sum+excluded.drop_sum, flips=flips+excluded.flips, kind=excluded.kind",
+                        (topic, token, float(drop), int(flip), kind))
+
+    def drift(self, topic=None):
+        q = "SELECT topic, token, n, drop_sum, flips, kind FROM drift"
+        rows = self.db.execute(q + (" WHERE topic=?" if topic else ""), (topic,) if topic else ()).fetchall()
+        return [dict(topic=t, token=k, n=n, drop=d / n, flips=f, kind=kd) for t, k, n, d, f, kd in rows]
 
     def delete_doc(self, doc_id):
         self.db.execute("DELETE FROM sentences WHERE doc_id=?", (doc_id,))

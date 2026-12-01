@@ -46,11 +46,11 @@ def coverage(store, topic, prompt):
     return len(store.search(kws, topic=topic, limit=1000)) if kws else 0, kws
 
 
-def fill_gap(store, topic, prompt="", roots=None, web=True, sources=("wiki",), pages=3,
+def fill_gap(store, topic, prompt="", roots=None, web=True, sources=("search", "wiki"), pages=3,
              min_hits=20, delay=1.0, log=print):
     """返回 {before, local, web, after, enough, keywords}"""
     store.cache_purge()
-    sources = sources or ("wiki",)
+    sources = sources or ("search", "wiki")
     before, kws = coverage(store, topic, prompt or topic)
     rep = dict(topic=topic, keywords=kws, before=before, local=0, web=0, after=before, enough=before >= min_hits)
     terms = kws or [topic]
@@ -62,9 +62,15 @@ def fill_gap(store, topic, prompt="", roots=None, web=True, sources=("wiki",), p
         log(f"[补知识] 「{topic}」知识库里已有 {rep['after']} 句相关的，够用。")
         return rep
     log(f"[补知识] 「{topic}」只有 {rep['after']} 句相关（要 {min_hits}），上网补：关键词 {'/'.join(kws) or topic}")
-    if rep["after"] < min_hits and web:
+    if rep["after"] < min_hits and web and "search" in sources:
+        from .browse import SearchBrowser  # 先用轻量搜索浏览器（走本机网络）
+        q = " ".join(dict.fromkeys([topic] + terms[:3]))
+        _, n = SearchBrowser(store, topic, open_pages=pages, delay=delay, log=log).run([q])
+        rep["web"] += n
+        rep["after"], _ = coverage(store, topic, prompt or topic)
+    if rep["after"] < min_hits and web and any(s in WEB_SOURCES for s in sources):
         seeds = []
-        for src in sources:
+        for src in [x for x in sources if x in WEB_SOURCES]:
             tpl, inc = WEB_SOURCES[src]
             for q in [topic] + terms[:3]:
                 seeds.append((tpl.format(q=urllib.parse.quote(q)), inc))

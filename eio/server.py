@@ -6,6 +6,7 @@
   GET  /gen?category=天气&prompt=下雨了&n=5
   POST /gen         JSON: {"category": "天气", "prompt": "下雨了", "n": 5, "ref": "可选参考答案", "mutate": 0}
   POST /ask         JSON: {"category": "台风", "prompt": "台风天能出门吗"}
+  POST /reason      JSON: {"topic": "Claude评价", "query": "Claude 评价", "n": 5}  或  {"topic": "Claude评价", "text": "Claude写代码很强"}
                     知识不够先自己补（硬盘 → 网络）、续训，再回答；可以问新类型
 """
 import json
@@ -108,8 +109,42 @@ def make_handler(run_dir, store_path=None, roots=None, web=True):
                 refresh_info()
             self._send(200, {"category": cat, "prompt": prompt, "learned": rep, "outputs": res, "log": logs[-12:]})
 
+        def _reason(self, q):
+            from .cli import DEF_STORE
+            from .meaning import Meaning
+            from .reason import Reasoner
+            from .store import Store
+            topic = str(q.get("topic") or "")[:30]
+            if not topic:
+                return self._send(400, {"error": "需要 topic，可选 text（要推理的原句）、query（先去搜）、n"})
+            logs = []
+            with lock:
+                st = Store(store_path or DEF_STORE)
+                if q.get("query") and web:
+                    from .browse import SearchBrowser
+                    SearchBrowser(st, topic, open_pages=3, log=lambda m: logs.append(str(m))).run([str(q["query"])[:100]])
+                if not st.sentences(topic) and not q.get("text"):
+                    st.close()
+                    return self._send(400, {"error": f"知识库里没有「{topic}」，加 query 先搜"})
+                R = Reasoner(st, topic, run=run_dir, log=lambda m: logs.append(str(m)))
+                if q.get("text"):
+                    cases = [c for c in [R.one(str(q["text"])[:120])] if c]
+                    st.db.commit()
+                else:
+                    cases, _ = R.run_all(n=max(1, min(int(q.get("n", 5)), 20)), must=q.get("must") and [q["must"]])
+                concl = R.conclusions()
+                st.close()
+            self._send(200, {"topic": topic, "cases": cases, "conclusions": concl["rules"], "log": logs[-12:]})
+
         def do_POST(self):
             u = urllib.parse.urlparse(self.path)
+            if u.path == "/reason":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    q = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                except Exception:
+                    return self._send(400, {"error": "JSON 格式不对"})
+                return self._reason(q)
             if u.path not in ("/gen", "/ask"):
                 return self._send(404, {"error": "not found"})
             try:
