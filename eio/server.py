@@ -46,7 +46,7 @@ def make_handler(run_dir, store_path=None, roots=None, web=True):
         world = World.load(run_dir)
         state["world"] = world
         last = meta["history"][-1] if meta.get("history") else {}
-        state["info"] = dict(name="E-IO", version=meta.get("version"), categories=world.categories,
+        state["info"] = dict(name=os.path.basename(os.path.normpath(run_dir)) if os.path.basename(os.path.normpath(run_dir)) not in ("eio", "demo") else "E-IO", version=meta.get("version"), categories=world.categories,
                 phrases=len(world.vocab), generations=last.get("gen"), epochs=last.get("epochs"),
                 agents=[dict(name=a["name"], success=last.get(a["name"] + "_success"),
                              meaning=last.get(a["name"] + "_meaning")) for a in meta["agents"]],

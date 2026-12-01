@@ -91,9 +91,17 @@ ENGINES = {"bing": search_bing, "ddg": search_ddg, "wiki": search_wiki}
 AGG_ORDER = ("bing", "ddg", "wiki")   # 聚合搜索的优先顺序：Bing 首选
 
 
-def search(query, engine="all", n=10, strict=False, log=print):
-    """engine="all" = 聚合搜索；也可以只用某一个引擎（失败时自动换下一个）。"""
+def search(query, engine="all", n=10, strict=False, log=print, turn=0, per_query=0):
+    """engine="all" = 聚合搜索；也可以只用某一个引擎（失败时自动换下一个）。
+    turn：第几次搜索。要多搜时轮换引擎：第 1 次 Bing 打头，第 2 次换 DDG 打头，第 3 次换维基打头……
+    per_query：每次只用几个引擎（0 = 全部），配合 turn 让每次搜索换一批引擎。"""
     order = [e for e in AGG_ORDER if not (strict and e == "bing")]
+    if turn and order:
+        k = turn % len(order)
+        order = order[k:] + order[:k]
+    if per_query and engine == "all":
+        order = order[:per_query]
+    lead = order[0] if order else None
     if engine != "all":
         order = [engine] + [e for e in order if e != engine]
         for e in order:
@@ -118,7 +126,7 @@ def search(query, engine="all", n=10, strict=False, log=print):
         for k, r in enumerate(res):
             key = r["url"].split("#")[0].rstrip("/")
             m = merged.setdefault(key, dict(r, score=0.0, engines=[]))
-            m["score"] += (1.0 / (k + 1)) * (1.3 if e == "bing" else 1.0)  # 排名越前分越高；Bing 首选
+            m["score"] += (1.0 / (k + 1)) * (1.3 if e == lead else 1.0)  # 排名越前分越高；这次打头的引擎加权
             m["engines"].append(e)
             if len(r.get("snippet", "")) > len(m.get("snippet", "")):
                 m["snippet"] = r["snippet"]
@@ -136,6 +144,7 @@ class SearchBrowser:
                  respect_robots=True, strict=False, log=print):
         self.store, self.topic, self.engine, self.strict = store, topic, engine, strict
         self.results, self.open_pages, self.delay, self.log = results, open_pages, delay, log
+        self.turn = 0
         self.cr = Crawler(store, topic, same_site=False, timeout=timeout, respect_robots=respect_robots, log=log)
 
     def run(self, queries):
@@ -143,8 +152,13 @@ class SearchBrowser:
             queries = [queries]
         total = opened = 0
         seen = set()
-        for q in queries:
-            res, eng = search(q, self.engine, self.results, strict=self.strict, log=self.log)
+        for qi, q in enumerate(queries):
+            # 多搜时轮换：每多搜一次换一个引擎打头，并且只用其中两个，让结果来源更多样
+            turn = (getattr(self, "turn", 0) + qi)
+            res, eng = search(q, self.engine, self.results, strict=self.strict, log=self.log,
+                              turn=turn, per_query=2 if len(queries) > 1 or turn else 0)
+            if not res and turn:
+                res, eng = search(q, self.engine, self.results, strict=self.strict, log=self.log)
             snips = [s for r in res for s in split_sentences(r["snippet"])]
             if snips:
                 _, n = self.store.add_doc(self.topic, f"search:{eng}:{q}", f"搜索摘要：{q}", snips, source="crawl")
@@ -178,5 +192,6 @@ class SearchBrowser:
                 total += n
                 self.log(f"[浏览] {(p.title.strip() or r['title'])[:30]}  +{n} 句")
                 time.sleep(self.delay)
+        self.turn = getattr(self, "turn", 0) + len(queries)
         self.log(f"[搜索浏览器] 打开 {opened} 页，新存 {total} 句到 {self.store.path}")
         return opened, total

@@ -57,7 +57,7 @@ def _train_kwargs(args):
                 mutate=args.mutate, keep_mutations=args.keep_mutations, workers=args.workers,
                 cpu=args.cpu, max_vocab=args.max_vocab, max_items=args.max_items,
                 select=not args.no_select, guard=not args.no_guard, reason_mid=not args.no_reason,
-                mature=args.mature)
+                mature=args.mature, tools=tuple(args.tools) if args.tools else None, save_every=args.save_every)
 
 
 def cmd_train(args):
@@ -273,6 +273,13 @@ def cmd_teacher(args):
     print(f"[E-IO] 存进知识库 {n} 句。接着训练：E-IO train --data 默认 即会读到；或 E-IO ask -c {args.topic} -p ...")
 
 
+def cmd_math_data(args):
+    from .mathdata import write
+    n = write(args.dir, args.n, args.seed)
+    print(f"[E-IO] 数学推理题库已生成：{args.dir}/train.jsonl（{n} 道题，类型 加减/乘除/应用题/方程/规律）和 {args.dir}/corpus/")
+    print(f"       训练 PO-1max：E-IO train --data {args.dir}/train.jsonl --corpus {args.dir}/corpus --out runs/PO-1max --tools math --generations 0")
+
+
 def cmd_evolve(args):
     """自己抓 → 自己存 → 自己训练，循环 N 轮。"""
     from .crawler import Crawler
@@ -389,7 +396,7 @@ def _add_train_args(s):
     s.add_argument("--out", default="runs/eio")
     s.add_argument("--resume", action="store_true", help="接着上次的权重继续训练（新词组会自动扩容）")
     s.add_argument("--fill", action="store_true", help="训练前检查每个类型知识够不够，不够自动补（硬盘 → 网络）")
-    s.add_argument("--generations", type=int, default=None, help="代数（默认 20）")
+    s.add_argument("--generations", type=int, default=None, help="代数（默认 20；0 = 不限制，一直练到 Ctrl+C 或 STOP 文件）")
     s.add_argument("--gen-epochs", type=int, default=None, help="每代训练几轮（默认 10）")
     s.add_argument("--agents", type=int, default=None, help="几个智能体互相比较（默认 3）")
     s.add_argument("--threshold", type=float, default=None, help="意思相似度达到多少算'像'（默认 0.45，只用来统计成功率，不挡推理）")
@@ -414,6 +421,8 @@ def _add_train_args(s):
     s.add_argument("--jieba", action="store_true", help="用 jieba 分词（需安装）")
     s.add_argument("--no-guard", action="store_true", help="关闭防骗评审（隐藏考官 + 作弊扣分 + 回滚）")
     s.add_argument("--no-reason", action="store_true", help="关闭训练中途的自己拼推理")
+    s.add_argument("--tools", nargs="+", choices=["math"], help="给模型配工具：math = 计算器（PO-1max 数学推理用）")
+    s.add_argument("--save-every", type=int, default=None, help="轮数不限制时每几代存一次（默认 5）")
     s.add_argument("--mature", type=float, default=None, help="成功率到多少算'成熟一半'，开始加推理（默认 0 = 没有门槛）")
 
 
@@ -529,6 +538,12 @@ def build_parser():
     s.add_argument("--run", default="runs/eio")
     s.add_argument("--store", default=DEF_STORE)
     s.set_defaults(func=cmd_aspects)
+
+    s = sub.add_parser("math-data", help="生成数学推理题库（PO-1max 用）")
+    s.add_argument("--dir", default="po1max_data")
+    s.add_argument("-n", type=int, default=400)
+    s.add_argument("--seed", type=int, default=0)
+    s.set_defaults(func=cmd_math_data)
 
     s = sub.add_parser("teacher", help="接外部 API（OpenAI 兼容）当老师：写答案存进知识库，再拿来训练自己的模型")
     s.add_argument("-t", "--topic", default="老师")

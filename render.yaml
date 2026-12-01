@@ -4,4 +4,4 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install numpy
-    startCommand: python -m eio serve --run models/demo --host 0.0.0.0
+    startCommand: python -m eio serve --run models/PO-1max --host 0.0.0.0

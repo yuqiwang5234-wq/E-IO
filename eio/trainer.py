@@ -8,6 +8,7 @@
   * 篡改后得分变高的新句子可以写回知识库（--keep-mutations），成为下一代的"信息"。
 """
 import csv
+import itertools
 import json
 import os
 import pickle
@@ -33,7 +34,7 @@ DEFAULTS = dict(
     chunk=2, jieba=False, shape=0.5,
     free=False, wild=0.0, wild_k=30, mutate=0.0, keep_mutations=False,
     focus=None, workers=0, cpu=1.0, max_vocab=3000, max_items=400, max_docs=3000, select=True, pool_cap=300,
-    guard=True, holdout=0.12, hack_penalty=0.5, reason_mid=True, mature=0.0,
+    guard=True, holdout=0.12, hack_penalty=0.5, reason_mid=True, mature=0.0, tools=(), save_every=5,
 )
 
 
@@ -435,7 +436,17 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
             log(f"[E-IO] 防骗评审：留出 {len(holdout)} 道隐藏考题（不参与训练），用另一套意思模型当考官")
         cfg.setdefault("hack_pen_by", {})
         guard_events = []
-        for g in range(1, cfg["generations"] + 1):
+        unlimited = not cfg["generations"] or cfg["generations"] <= 0
+        if unlimited:
+            log(f"[E-IO] 轮数不限制：一直练下去。每 {cfg.get('save_every', 5)} 代存一次；按 Ctrl+C 或在 {out_dir} 里放一个 STOP 文件就停（会先存好）。")
+        gens = itertools.count(1) if unlimited else range(1, cfg["generations"] + 1)
+        for g in gens:
+            if os.path.exists(os.path.join(out_dir, "STOP")):
+                os.remove(os.path.join(out_dir, "STOP"))
+                log("[E-IO] 看到 STOP，停下来存档。")
+                break
+            if unlimited and g > 1 and (g - 1) % cfg.get("save_every", 5) == 0:
+                save_meta(out_dir, cfg, names, best, item_info, history)
             gen = gen0 + g
             for it in batch:
                 item_info[it["id"]] = (it["prompt"], it["target"])
@@ -517,7 +528,7 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
             for n in flagged:   # 被判在骗评审的，不能当别人的父母
                 rates[n] = -1.0
             # 自然选择：每 3 代，落后太多的被最强者的变异后代取代
-            if cfg["select"] and len(names) > 1 and g % 3 == 0 and g < cfg["generations"]:
+            if cfg["select"] and len(names) > 1 and g % 3 == 0 and (unlimited or g < cfg["generations"]):
                 lo = min(names, key=lambda n: rates[n])
                 hi = max(names, key=lambda n: rates[n])
                 if rates[hi] - rates[lo] > 0.25:
@@ -528,6 +539,8 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
                     succ[lo] = list(succ[hi][-30:])
                     gaps[lo] = 0.0
                     log(f"         ↳ 演化：{lo} 落后 {rates[hi] - rates[lo]:.0%}，被淘汰，由 {hi} 的变异后代接替")
+    except KeyboardInterrupt:
+        log("[E-IO] 收到停止，存档中……")
     finally:
         if ex:
             ex.shutdown()
@@ -600,4 +613,13 @@ def generate(out_dir, category, prompt, n=5, samples=24, agent=None, ref=None, m
             if out not in cand or cand[out]["score"] < score:
                 cand[out] = dict(text=out, agent=a.name, score=score, read=read, topical=topical,
                                  meaning=meaning, ops=ops)
-    return sorted(cand.values(), key=lambda d: -d["score"])[:n]
+    res = sorted(cand.values(), key=lambda d: -d["score"])[:n]
+    if "math" in (meta.get("cfg", {}).get("tools") or w.cfg.get("tools") or []):
+        from .mathdata import solve
+        sv = solve(prompt)
+        if sv:   # 计算工具算出来的推理句放第一条；智能体拼的照样列在后面
+            out = sv[1]
+            res.insert(0, dict(text=out, agent="计算工具", score=9.0, read=w.readability.score(units(out, w.cfg["chunk"]), tlen),
+                               topical=w.judge.sim(out, prompt), meaning=w.judge.sim(out, ref) if ref else None, ops=[]))
+            res = res[:n]
+    return res
