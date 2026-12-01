@@ -244,6 +244,35 @@ def cmd_store(args):
     st.close()
 
 
+def cmd_teacher(args):
+    """接外部 API 当老师：写答案 → 存知识库 → 训练时变成题。"""
+    from . import teacher
+    cfg = teacher.load(args.config, base_url=args.base_url, model=args.model, key_env=args.key_env)
+    if args.save:
+        teacher.save({k: v for k, v in cfg.items() if k != "api_key" or v}, args.config)
+        print(f"[E-IO] 老师配置已存到 {args.config}（钥匙请放环境变量 {cfg['key_env']}）")
+    if args.test:
+        try:
+            print(f"[E-IO] 连接 {cfg['base_url']} · 模型 {cfg['model']} → {teacher.chat(cfg, '用一句话说说什么是学习')}")
+        except Exception as e:
+            print(f"[E-IO] 连不上：{e}")
+        return
+    prompts = list(args.prompt or [])
+    if args.file:
+        with open(args.file, encoding="utf-8") as f:
+            prompts += [l.strip() for l in f if l.strip()]
+    if not prompts:
+        if not args.save:
+            print("[E-IO] 给我题目：-p 题目1 题目2 ... 或 --file 题目.txt")
+        return
+    from .store import Store
+    st = Store(args.store)
+    print(f"[E-IO] 老师 {cfg['model']} 开始写答案（{len(prompts)} 题）→ [{args.topic}]")
+    n, _ = teacher.teach(st, args.topic, prompts, cfg)
+    st.close()
+    print(f"[E-IO] 存进知识库 {n} 句。接着训练：E-IO train --data 默认 即会读到；或 E-IO ask -c {args.topic} -p ...")
+
+
 def cmd_evolve(args):
     """自己抓 → 自己存 → 自己训练，循环 N 轮。"""
     from .crawler import Crawler
@@ -363,8 +392,8 @@ def _add_train_args(s):
     s.add_argument("--generations", type=int, default=None, help="代数（默认 20）")
     s.add_argument("--gen-epochs", type=int, default=None, help="每代训练几轮（默认 10）")
     s.add_argument("--agents", type=int, default=None, help="几个智能体互相比较（默认 3）")
-    s.add_argument("--threshold", type=float, default=None, help="意思相似度达到多少算'像'（默认 0.55）")
-    s.add_argument("--read-threshold", type=float, default=None, help="可读性达到多少算'能看懂'（默认 0.6）")
+    s.add_argument("--threshold", type=float, default=None, help="意思相似度达到多少算'像'（默认 0.45，只用来统计成功率，不挡推理）")
+    s.add_argument("--read-threshold", type=float, default=None, help="可读性达到多少算'能看懂'（默认 0.5，只用来统计）")
     s.add_argument("--grab", type=int, default=None, help=">0 时自己挑 N 份资料组成词组池")
     s.add_argument("--peer", type=float, default=None, help="向别人的成功学习的力度（默认 0.5）")
     s.add_argument("--style", type=float, default=None, help="风格权重（默认 0.3）")
@@ -385,7 +414,7 @@ def _add_train_args(s):
     s.add_argument("--jieba", action="store_true", help="用 jieba 分词（需安装）")
     s.add_argument("--no-guard", action="store_true", help="关闭防骗评审（隐藏考官 + 作弊扣分 + 回滚）")
     s.add_argument("--no-reason", action="store_true", help="关闭训练中途的自己拼推理")
-    s.add_argument("--mature", type=float, default=None, help="成功率到多少算'成熟一半'，开始加推理（默认 0.5）")
+    s.add_argument("--mature", type=float, default=None, help="成功率到多少算'成熟一半'，开始加推理（默认 0 = 没有门槛）")
 
 
 def build_parser():
@@ -500,6 +529,19 @@ def build_parser():
     s.add_argument("--run", default="runs/eio")
     s.add_argument("--store", default=DEF_STORE)
     s.set_defaults(func=cmd_aspects)
+
+    s = sub.add_parser("teacher", help="接外部 API（OpenAI 兼容）当老师：写答案存进知识库，再拿来训练自己的模型")
+    s.add_argument("-t", "--topic", default="老师")
+    s.add_argument("-p", "--prompt", nargs="+", help="题目")
+    s.add_argument("--file", help="题目文件，一行一题")
+    s.add_argument("--base-url", help="接口地址，如 https://api.deepseek.com/v1 或 http://localhost:11434/v1")
+    s.add_argument("--model", help="模型名")
+    s.add_argument("--key-env", help="放钥匙的环境变量名（默认 E_IO_API_KEY）")
+    s.add_argument("--config", default="eio_teacher.json")
+    s.add_argument("--save", action="store_true", help="把这次的接口设置存起来")
+    s.add_argument("--test", action="store_true", help="只测试能不能连上")
+    s.add_argument("--store", default="eio_data/store.db")
+    s.set_defaults(func=cmd_teacher)
 
     s = sub.add_parser("gen", help="生成输出")
     s.add_argument("-c", "--category", required=True)

@@ -140,7 +140,10 @@ class Reasoner:
             try:
                 from .trainer import generate
                 r = generate(self.run, self.topic, orig, n=1, ref=orig, mutate_rate=0.0)
-                if r and r[0]["text"] and self.mm.sim(orig, r[0]["text"]) >= 0.6 and len(r[0]["text"]) >= 0.4 * len(orig):
+                if r and r[0]["text"]:   # v0.6：没有门槛，智能体拼什么都先用；再和"按意思自拼"比，谁近用谁
+                    own = self.self_assemble(orig)
+                    if self.mm.sim(orig, own) > self.mm.sim(orig, r[0]["text"]):
+                        return own, "按意思自拼"
                     return r[0]["text"], r[0]["agent"]
             except SystemExit:
                 pass
@@ -287,6 +290,41 @@ def refine(prompt, start, docs, mm, P, chunk=2, jieba=False):
         mm.w_ctx = old
 
 
+def wander(start_pool, dist, rng, iters=40, temp=0.02, max_units=10):
+    """随机方向推理：
+    1. 从资料里随便抽 2~4 个词组当起点（随便一个方向）；
+    2. 每一步随机改一下：加一个 / 换一个 / 删一个 / 换顺序；
+    3. 量一次"离目标多远"（dist），变近就留下，变远偶尔也留（温度 temp，避免卡死）；
+    4. 记下每一步的距离，返回最近的那一句。"""
+    pool = list(dict.fromkeys(u for u in start_pool if u))
+    if not pool:
+        return "", 1.0, 1.0, []
+    k = int(rng.integers(2, min(4, len(pool)) + 1)) if len(pool) >= 2 else 1
+    cur = [pool[i] for i in rng.choice(len(pool), size=k, replace=False)]
+    dc = dist(join(cur))
+    d0, best, bestd, path = dc, list(cur), dc, [round(dc, 3)]
+    for _ in range(iters):
+        t = list(cur)
+        op = int(rng.integers(4))
+        if op == 0 and len(t) < max_units:
+            t.insert(int(rng.integers(len(t) + 1)), pool[int(rng.integers(len(pool)))])
+        elif op == 1 and t:
+            t[int(rng.integers(len(t)))] = pool[int(rng.integers(len(pool)))]
+        elif op == 2 and len(t) > 1:
+            t.pop(int(rng.integers(len(t))))
+        elif len(t) > 1:
+            i, j = rng.choice(len(t), size=2, replace=False)
+            t[i], t[j] = t[j], t[i]
+        t = list(dict.fromkeys(t))
+        d = dist(join(t))
+        if d < dc or rng.random() < np.exp(-(d - dc) / max(temp, 1e-6)) * 0.1:
+            cur, dc = t, d
+            if d < bestd:
+                best, bestd = list(t), d
+                path.append(round(d, 3))
+    return join(best), d0, bestd, path
+
+
 class ReasonEvolver:
     """模型成熟一半后启动：
     - 智能体先拼 → 推理在它基础上自己拼（看不到答案）；
@@ -307,6 +345,27 @@ class ReasonEvolver:
         self.mm = Meaning([d for ds in self.docs.values() for d in ds][:4000])   # 推理用自己的意思模型，和考官分开
         self.rng = np.random.default_rng(seed)
         self.trace = []
+        self.est_gap, self.wander_log = [], []
+
+    def _estimator(self, prompt, docs, P):
+        """智能体自己估计"离答案多近"（看不到答案）：像资料里相关的句子 + 贴题。"""
+        if len(docs) > 300:
+            docs = docs[:: max(1, len(docs) // 300)]
+        ranked = sorted(docs, key=lambda d: -self.mm.sim(prompt, d))[: int(P["k_docs"])]
+
+        def est(t):
+            if not t:
+                return 0.0
+            know = max((self.mm.sim(d, t) for d in ranked), default=0.0)
+            return P["w_know"] * know + (1 - P["w_know"]) * self.mm.sim(prompt, t)
+        return est
+
+    def _pool(self, prompt, us, docs):
+        if len(docs) > 300:
+            docs = docs[:: max(1, len(docs) // 300)]
+        near = sorted(docs, key=lambda d: -self.mm.sim(prompt, d))[:4]
+        rnd = [docs[int(i)] for i in self.rng.integers(0, len(docs), size=min(3, len(docs)))] if docs else []
+        return list(us) + [u for d in near + rnd for u in units(d, self.chunk, self.jieba)]
 
     def _agent_units(self, w, a, it):
         c = it["category"]
@@ -322,7 +381,14 @@ class ReasonEvolver:
             us = self._agent_units(w, a, it)
             raw, _ = self.auditor.score(join(us), it["prompt"], it["target"], us)
             out, steps = refine(it["prompt"], us, docs, self.mm, P, self.chunk, self.jieba)
+            # 看不到答案时：随机方向出发，用"自己估计的距离"迭代；最后三条候选里挑自己估计最近的
+            est = self._estimator(it["prompt"], docs, P)
+            wout, _, _, _ = wander(self._pool(it["prompt"], us, docs), lambda t: 1 - est(t), self.rng, iters=25)
+            cands = [(join(us), "智能体"), (out, "自己拼"), (wout, "随机方向")]
+            out, how = max(cands, key=lambda c: est(c[0]) if c[0] else -1)
+            steps = [f"自己选：{how}（自估距离 {1 - est(out):.2f}）"] + (steps if how == "自己拼" else [])
             sc, flags = self.auditor.score(out, it["prompt"], it["target"])
+            self.est_gap.append(abs((1 - est(out)) - (1 - sc)))
             raw_d.append(1 - raw)
             ds.append(1 - sc)
             if len(ex) < 2:
@@ -340,11 +406,23 @@ class ReasonEvolver:
                 continue
             us = self._agent_units(w, a, it)
             out, _ = refine(it["prompt"], us, docs, self.mm, self.P, self.chunk, self.jieba)
+            # 训练题能看到答案：从随机方向出发，每步量"离目标多远"，迭代变近
+            pool = self._pool(it["prompt"], us, docs) + units(it["prompt"], self.chunk, self.jieba)
+            pool = [u for u in pool if u in w.idx]
+            wout, d0, d1, path = wander(pool, lambda t: 1 - w.judge.sim(t, it["target"]), self.rng, iters=40)
+            self.wander_log.append((d0, d1, len(path) - 1))
+            if wout and w.judge.sim(wout, it["target"]) > w.judge.sim(out, it["target"]):
+                out = wout
             ids = [w.idx[u] for u in units(out, self.chunk, self.jieba) if u in w.idx]
-            if not ids or w.judge.sim(out, it["target"]) <= w.judge.sim(join(us), it["target"]) + 0.05:
+            if not ids or w.judge.sim(out, it["target"]) <= w.judge.sim(join(us), it["target"]) + 0.03:
                 continue
             if hack_flags(out, it["prompt"], it["target"])[0] > 0:
                 continue
+            try:   # 随机方向拼出来的必须还能读，否则不教（防止教会它碎片）
+                if w.readability.score(w.expand(units(out, self.chunk, self.jieba)), len(it["target"])) < 0.45:
+                    continue
+            except Exception:
+                pass
             c = it["category"]
             pool = np.unique(np.concatenate([w.pool[c], np.array(ids + [0], dtype=np.int64)]))
             a.imitate(w.cat_id[c], w.prompt_ids(it["prompt"]), pool, ids, 0.3)
@@ -378,7 +456,15 @@ class ReasonEvolver:
                 t0, ex0 = t1, ex1
             else:
                 msg += f"（新推理开发题变近 {d0:.3f}→{bestd:.3f}，验证题却变远 {t0:.3f}→{t1:.3f}：像在骗考官，不采纳）"
+        self.wander_log = []
         taught = self.teach(w, a, list(train_items)[:20]) if train_items else 0
+        if self.wander_log:
+            a0 = float(np.mean([x[0] for x in self.wander_log]))
+            a1 = float(np.mean([x[1] for x in self.wander_log]))
+            st = float(np.mean([x[2] for x in self.wander_log]))
+            msg += f"；随机方向出发 距离 {a0:.2f}→{a1:.2f}（平均变近 {st:.1f} 步）"
+        if self.est_gap:
+            msg += f"；自估距离误差 {float(np.mean(self.est_gap[-20:])):.2f}"
         if taught:
             msg += f"；推理教会智能体 {taught} 题"
         self.log(msg)

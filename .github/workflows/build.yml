@@ -39,6 +39,7 @@ jobs:
           ./E-IO reason -t 测试 --must Claude -n 3 --no-train
           ./E-IO store --add 视角 "AI的价值在于帮助人类提高效率。" "AI的价值观要和人类一致。" "人们讨论AI的价值和意义。" "AI未来可能带来失控风险。" "风险在于将来可能造成损失。" "AI的风险可能威胁人类的价值。"
           ./E-IO aspects -t 视角
+          ./E-IO teacher --help
       - uses: actions/upload-artifact@v4
         with:
           name: E-IO-${{ matrix.os }}
@@ -48,3 +49,39 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/E-IO*
+
+  studio:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build E-IO Studio (C++ / Dear ImGui / GLFW)
+        run: |
+          cmake -S studio -B studio/build -A x64
+          cmake --build studio/build --config Release
+          copy studio\build\Release\E-IO-Studio.exe .
+      - uses: actions/download-artifact@v4
+        with:
+          name: E-IO-windows-latest
+          path: eio-win
+      - name: Bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory bundle | Out-Null
+          Copy-Item E-IO-Studio.exe bundle/
+          Copy-Item eio-win/E-IO.exe bundle/
+          Copy-Item README.md bundle/
+          Compress-Archive -Path bundle/* -DestinationPath E-IO-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: E-IO-Studio
+          path: |
+            E-IO-Studio.exe
+            E-IO-Windows.zip
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            E-IO-Studio.exe
+            E-IO-Windows.zip

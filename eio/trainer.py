@@ -24,13 +24,16 @@ from .mutate import mutate
 from .guard import Auditor, hack_flags
 from .text import BOS, EOS, join, units
 
+_CLAUSE_SPLIT = re.compile(r"[，,。；;！!？?\n：:]")
+_CJK = re.compile(r"[\u3400-\u9fff]")
+
 DEFAULTS = dict(
-    generations=20, gen_epochs=10, agents=3, threshold=0.55, read_threshold=0.6, max_len=12,
-    w_meaning=1.0, w_read=0.5, w_style=0.3, peer=0.5, grab=0, lr=0.1, judge="ngram", seed=7,
+    generations=20, gen_epochs=10, agents=3, threshold=0.45, read_threshold=0.5, max_len=12,
+    w_meaning=1.0, w_read=0.5, w_style=0.3, clauses=True, max_clauses=1500, clause_bonus=1.0, peer=0.5, grab=0, lr=0.1, judge="ngram", seed=7,
     chunk=2, jieba=False, shape=0.5,
     free=False, wild=0.0, wild_k=30, mutate=0.0, keep_mutations=False,
     focus=None, workers=0, cpu=1.0, max_vocab=3000, max_items=400, max_docs=3000, select=True, pool_cap=300,
-    guard=True, holdout=0.12, hack_penalty=0.5, reason_mid=True, mature=0.5,
+    guard=True, holdout=0.12, hack_penalty=0.5, reason_mid=True, mature=0.0,
 )
 
 
@@ -140,8 +143,47 @@ class World:
                 for u in set(d):
                     inv.setdefault(u, []).append(k)
             self.inv[c] = inv
-        self.charset = sorted({ch for u in self.vocab[2:] for ch in u}) or list("的了是")
+        # 完整分句扶上主位：把资料里的完整分句也当成可以直接挑的"大词组"
+        self.clause_ids, self.doc_clauses = set(), {c: [[] for _ in ds] for c, ds in self.docs.items()}
+        if cfg.get("clauses", True):
+            per = max(50, cfg.get("max_clauses", 1500) // max(1, len(self.docs)))
+            for c, ds in self.docs.items():
+                cnt, where = {}, {}
+                for k, t in enumerate(ds):
+                    for cl in _CLAUSE_SPLIT.split(t):
+                        cl = cl.strip()
+                        if 5 <= len(cl) <= 26 and len(_CJK.findall(cl)) >= 0.6 * len(cl):
+                            cnt[cl] = cnt.get(cl, 0) + 1
+                            where.setdefault(cl, []).append(k)
+                for cl, _ in sorted(cnt.items(), key=lambda x: (-x[1], len(x[0])))[:per]:
+                    if cl not in self.idx:
+                        self.idx[cl] = len(self.vocab)
+                        self.vocab.append(cl)
+                    i = self.idx[cl]
+                    self.clause_ids.add(i)
+                    for k in where[cl]:
+                        self.doc_clauses[c][k].append(i)
+                ids = sorted({i for lst in self.doc_clauses[c] for i in lst})
+                if ids:
+                    self.pool[c] = np.unique(np.concatenate([self.pool[c], np.array(ids, dtype=np.int64)]))
+            self.all_ids = np.arange(2, len(self.vocab), dtype=np.int64)
+        self.charset = sorted({ch for u in self.vocab[2:] if len(u) <= 4 for ch in u}) or list("的了是")
         self._prep = None
+
+    def expand(self, us):
+        """可读性按小词组算：完整分句拆开再算。"""
+        out = []
+        for u in us:
+            out.extend(self.U(u) if len(u) > 4 and self.idx.get(u) in getattr(self, "clause_ids", ()) else [u])
+        return out
+
+    def clause_prior(self, a, bonus):
+        """给智能体一个先验：完整分句排在前面（只抬到 bonus，不会重复叠加）。"""
+        for c, ci in self.cat_id.items():
+            ids = sorted({i for lst in self.doc_clauses.get(c, []) for i in lst})
+            if ids and ci < a.theta.shape[0]:
+                ids = [i for i in ids if i < a.theta.shape[1]]
+                a.theta[ci, ids] = np.maximum(a.theta[ci, ids], bonus)
 
     def U(self, t):
         return units(t, self.cfg["chunk"], self.cfg["jieba"])
@@ -198,7 +240,8 @@ def episode(w, a, it, cfg, own_c, other_c, mut_cap):
         l = sw[cand] + a.src_focus * rel
         p = np.exp(l - l.max()); p /= p.sum()
         chosen = a.rng.choice(cand, size=min(cfg["grab"], len(cand)), replace=False, p=p)
-        pool = np.array([EOS_ID] + sorted({u for k in chosen for u in w.doc_ids[c][k]}), dtype=np.int64)
+        dc = getattr(w, "doc_clauses", {}).get(c) or [[] for _ in w.doc_ids[c]]
+        pool = np.array([EOS_ID] + sorted({u for k in chosen for u in w.doc_ids[c][k] + dc[k]}), dtype=np.int64)
     elif len(pool) > cfg["pool_cap"]:   # 信息太多：先按题目检索相关资料，缩小词组池
         hits = {}
         for u in set(pid.tolist()):
@@ -206,8 +249,11 @@ def episode(w, a, it, cfg, own_c, other_c, mut_cap):
                 hits[k] = hits.get(k, 0) + 1
         ranked = sorted(hits, key=lambda k: -hits[k])
         sel = set()
+        dc = getattr(w, "doc_clauses", {}).get(c)
         for k in ranked:
             sel.update(w.doc_ids[c][k])
+            if dc:
+                sel.update(dc[k])
             if len(sel) >= cfg["pool_cap"]:
                 break
         if sel:
@@ -222,7 +268,7 @@ def episode(w, a, it, cfg, own_c, other_c, mut_cap):
         txt = join(us)
         v = j.vec(txt)
         meaning = j.cos(v, tv)
-        read = w.readability.score(us, tlen)
+        read = w.readability.score(w.expand(us), tlen)
         style = 0.0
         if own_c is not None and other_c is not None:
             style = j.cos(v, own_c) - 0.5 * j.cos(v, other_c)
@@ -348,6 +394,7 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
                 a.mut = cfg["mutate"]
         else:
             a = Agent(n, V, C, seed=cfg["seed"] + i, temperature=0.8 + 0.25 * i, lr=cfg["lr"], mut=cfg["mutate"])
+        w.clause_prior(a, cfg["clause_bonus"])
         a.save(p)
     workers = cfg["workers"] or max(1, min(len(names), int(round((os.cpu_count() or 1) * cfg["cpu"]))))
     best = {b["id"]: b for b in (old or {}).get("best", []) if "seq" in b}
@@ -453,10 +500,10 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
                         gf.write(json.dumps(ev, ensure_ascii=False) + "\n")
             flagged = {e["agent"] for e in guard_events if e["gen"] == gen}
             # 成熟一半：智能体 + 自己拼推理，用距离评分演化自己的推理
-            if auditor and cfg["reason_mid"] and max(rates.values()) >= cfg["mature"]:
+            if auditor and cfg["reason_mid"] and max(rates.values()) >= cfg["mature"]:  # v0.6 默认 0：没有门槛，第 1 代就推理
                 if evolver is None:
                     from .reason import ReasonEvolver
-                    log(f"         ↳ 模型成熟一半（成功率 {max(rates.values()):.0%} ≥ {cfg['mature']:.0%}），开始加入自己拼推理")
+                    log("         ↳ 推理开启（没有门槛）：智能体拼 + 自己拼 + 随机方向迭代，按离目标的距离选")
                     evolver = ReasonEvolver(out_dir, w.docs, auditor, [h["target"] for h in holdout],
                                             cfg["chunk"], cfg["jieba"], seed=cfg["seed"] + gen, log=log)
                 lead = max((n for n in names if n not in flagged), key=lambda n: rates[n], default=names[0])
@@ -544,7 +591,7 @@ def generate(out_dir, category, prompt, n=5, samples=24, agent=None, ref=None, m
             if rate > 0 and s > 0:
                 us, ops = mutate(us, rate, a.rng, w.charset, w.vocab)
             out = join(us)
-            read = w.readability.score(us, tlen)
+            read = w.readability.score(w.expand(us), tlen)
             topical = w.judge.sim(out, prompt)
             meaning = w.judge.sim(out, ref) if ref else None
             score = read + 1.0 * topical + (meaning or 0)
