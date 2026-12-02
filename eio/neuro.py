@@ -181,7 +181,10 @@ class NeuroCore:
     def save(self, path):
         os.makedirs(path, exist_ok=True)
         idx = np.nonzero(self.touched)[0].astype(np.int64)
-        np.savez_compressed(os.path.join(path, "neuro.npz"), idx=idx, rows=self.E[idx].astype(np.float16),
+        R = self.E[idx]
+        scale = (np.abs(R).max(1) / 127.0 + 1e-12).astype(np.float32)   # 每行一个缩放：int8 存，体积约减半
+        q = np.clip(np.rint(R / scale[:, None]), -127, 127).astype(np.int8)
+        np.savez_compressed(os.path.join(path, "neuro.npz"), idx=idx.astype(np.int32), rows_q=q, scale=scale,
                             A=self.A, B=self.B, V=self.V, wb=np.array([self.wb[h] for h in self.HEADS], np.float32),
                             mix=np.array([self.mix[h] for h in self.HEADS], np.float32),
                             meta=np.array([self.mb, self.H, self.seed, self.D], np.int64))
@@ -196,8 +199,12 @@ class NeuroCore:
         mb, H, seed, D = (int(x) for x in z["meta"])
         n = cls(mb=mb, H=H, seed=seed)
         assert n.D == D
-        n.E[z["idx"]] = z["rows"].astype(np.float32)
-        n.touched[z["idx"]] = True
+        idx = z["idx"].astype(np.int64)
+        if "rows_q" in z:
+            n.E[idx] = z["rows_q"].astype(np.float32) * z["scale"][:, None]
+        else:   # 旧格式（fp16）
+            n.E[idx] = z["rows"].astype(np.float32)
+        n.touched[idx] = True
         n.A, n.B, n.V = z["A"].copy(), z["B"].copy(), z["V"].copy()
         if "wb" in z:
             n.wb = dict(zip(cls.HEADS, (float(x) for x in z["wb"])))

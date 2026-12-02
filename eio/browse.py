@@ -79,6 +79,109 @@ def search_bing(query, n=10):
     return out
 
 
+class Blocked(Exception):
+    """搜索引擎要求验证码 / 拒绝访问：这次跳过它。"""
+
+
+_OPENER = None
+
+
+def _get_cookie(url, timeout=15):
+    """带 cookie 的请求（360 搜索第一次访问要先拿 cookie）。"""
+    global _OPENER
+    import http.cookiejar
+    if _OPENER is None:
+        _OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA.replace("E-IO/0.4", "Chrome/124 Safari/537.36"),
+                                               "Accept-Language": "zh-CN,zh;q=0.9"})
+    with _OPENER.open(req, timeout=timeout) as r:
+        final = r.geturl()
+        html = r.read(3_000_000).decode("utf-8", "ignore")
+    if re.search(r"captcha|antispider|verify|wappass|ds_svcp", final, re.I) or len(html) < 5000:
+        raise Blocked(f"要求验证码或拒绝（{urllib.parse.urlparse(final).netloc}）")
+    return html
+
+
+def search_360(query, n=10):
+    """360 搜索（so.com）：结果里 data-mdurl 就是真实网址。"""
+    html = _get_cookie("https://www.so.com/s?" + urllib.parse.urlencode({"q": query}))
+    out = []
+    for block in re.split(r'<li[^>]*class="res-list', html)[1:]:
+        m = re.search(r'<h3[^>]*>\s*<a[^>]*?href="([^"]+)"([^>]*)>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        real = re.search(r'data-mdurl="([^"]+)"', m.group(2) + block[:3000])
+        url = (real.group(1) if real else m.group(1)).replace("&amp;", "&")
+        host = urllib.parse.urlparse(url).netloc
+        if not url.startswith("http") or (host.endswith("so.com") and not host.startswith(("wenku.", "baike."))) \
+                or "/s?" in url or "image." in host:
+            continue
+        sn = re.search(r'data-result-summary[^>]*>(.*?)</span>', block, re.S) or \
+            re.search(r'<(?:p|div)[^>]*class="[^"]*(?:res-desc|res-rich)[^"]*"[^>]*>(.*?)</(?:p|div)>', block, re.S)
+        sn = _clean(sn.group(1)) if sn else ""
+        sn = re.sub(r"^\d{4}年\d{1,2}月\d{1,2}日\s*-\s*", "", sn)
+        out.append(dict(title=_clean(m.group(3)), url=url, snippet=sn))
+        if len(out) >= n:
+            break
+    return out
+
+
+def search_sogou(query, n=10):
+    """搜狗：结果是 /link?url= 跳转，打开跳转页拿真实网址。（数据中心 IP 常被要求验证码，在家里网络一般可以）"""
+    html = _get_cookie("https://www.sogou.com/web?" + urllib.parse.urlencode({"query": query}))
+    out = []
+    for block in re.split(r'<div class="(?:vrwrap|rb)"', html)[1:]:
+        m = re.search(r'<h3[^>]*>\s*<a[^>]*?href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        url = m.group(1).replace("&amp;", "&")
+        du = re.search(r'data-url="(https?://[^"]+)"', block)
+        if du:
+            url = du.group(1)
+        elif url.startswith("/link?"):
+            try:
+                page = _get("https://www.sogou.com" + url, timeout=8)
+                r = re.search(r'(?:location\.replace|URL=)\(?["\']?(https?://[^"\')]+)', page)
+                url = r.group(1) if r else ""
+            except Exception:
+                url = ""
+        if not url.startswith("http"):
+            continue
+        sn = re.search(r'class="(?:space-txt|str-text-info|ft|text-layout)[^"]*"[^>]*>(.*?)</(?:p|div)>', block, re.S)
+        out.append(dict(title=_clean(m.group(2)), url=url, snippet=_clean(sn.group(1)) if sn else ""))
+        if len(out) >= n:
+            break
+    return out
+
+
+def search_baidu(query, n=10):
+    """百度：结果块的 mu 属性是真实网址。（数据中心 IP 常被要求验证码，在家里网络一般可以）"""
+    html = _get_cookie("https://www.baidu.com/s?" + urllib.parse.urlencode({"wd": query, "rn": n}))
+    out = []
+    for block in re.split(r'<div class="(?:result|result-op) c-container', html)[1:]:
+        mu = re.search(r'\bmu="(https?://[^"]+)"', block)
+        m = re.search(r'<h3[^>]*>\s*<a[^>]*?href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m or not mu or "baidu.com" in urllib.parse.urlparse(mu.group(1)).netloc and "baike" not in mu.group(1):
+            continue
+        sn = re.search(r'class="[^"]*(?:content-right|c-abstract|c-span-last)[^"]*"[^>]*>(.*?)</(?:span|div)>', block, re.S)
+        out.append(dict(title=_clean(m.group(2)), url=mu.group(1), snippet=_clean(sn.group(1)) if sn else ""))
+        if len(out) >= n:
+            break
+    return out
+
+
+SEARX_URL = None   # 自己搭的 SearXNG（本身就是聚合搜索引擎），--searx http://127.0.0.1:8888
+
+
+def search_searx(query, n=10):
+    if not SEARX_URL:
+        raise Blocked("没设 --searx")
+    d = json.loads(_get(SEARX_URL.rstrip("/") + "/search?" + urllib.parse.urlencode(
+        {"q": query, "format": "json", "language": "zh-CN"})))
+    return [dict(title=r.get("title", ""), url=r["url"], snippet=r.get("content", ""))
+            for r in d.get("results", [])[:n] if r.get("url")]
+
+
 def search_wiki(query, n=10, lang="zh"):
     q = urllib.parse.urlencode({"action": "query", "list": "search", "srsearch": query, "srlimit": n,
                                 "format": "json", "utf8": 1})
@@ -87,15 +190,20 @@ def search_wiki(query, n=10, lang="zh"):
                  snippet=_clean(r.get("snippet", ""))) for r in d.get("query", {}).get("search", [])]
 
 
-ENGINES = {"bing": search_bing, "ddg": search_ddg, "wiki": search_wiki}
-AGG_ORDER = ("bing", "ddg", "wiki")   # 聚合搜索的优先顺序：Bing 首选
+ENGINES = {"bing": search_bing, "ddg": search_ddg, "360": search_360, "sogou": search_sogou,
+           "baidu": search_baidu, "searx": search_searx, "wiki": search_wiki}
+AGG_ORDER = ("bing", "360", "ddg", "sogou", "baidu", "searx", "wiki")   # 聚合搜索的优先顺序
+NO_ROBOTS = {"bing", "360", "sogou", "baidu"}   # 这几个的 robots.txt 不允许程序搜；--strict-robots 时跳过
+_DOWN = {}   # 引擎 -> 冷却到什么时候（被要求验证码后歇 10 分钟）
 
 
-def search(query, engine="all", n=10, strict=False, log=print, turn=0, per_query=0):
+def search(query, engine="all", n=10, strict=False, log=print, turn=0, per_query=0, skip=()):
     """engine="all" = 聚合搜索；也可以只用某一个引擎（失败时自动换下一个）。
     turn：第几次搜索。要多搜时轮换引擎：第 1 次 Bing 打头，第 2 次换 DDG 打头，第 3 次换维基打头……
     per_query：每次只用几个引擎（0 = 全部），配合 turn 让每次搜索换一批引擎。"""
-    order = [e for e in AGG_ORDER if not (strict and e == "bing")]
+    now = time.time()
+    order = [e for e in AGG_ORDER if not (strict and e in NO_ROBOTS) and _DOWN.get(e, 0) < now
+             and (e != "searx" or SEARX_URL) and e not in skip]
     if turn and order:
         k = turn % len(order)
         order = order[k:] + order[:k]
@@ -111,6 +219,8 @@ def search(query, engine="all", n=10, strict=False, log=print, turn=0, per_query
                     log(f"[搜索] {e}：「{query}」→ {len(res)} 条结果")
                     return res, e
             except Exception as ex:
+                if isinstance(ex, Blocked):
+                    _DOWN[e] = time.time() + 600
                 log(f"[搜索] {e} 失败：{ex}，换下一个引擎")
         return [], None
     merged, used = {}, []
@@ -118,6 +228,8 @@ def search(query, engine="all", n=10, strict=False, log=print, turn=0, per_query
         try:
             res = ENGINES[e](query, n)
         except Exception as ex:
+            if isinstance(ex, Blocked):
+                _DOWN[e] = time.time() + 600   # 被要求验证码：这个引擎歇 10 分钟，别硬闯
             log(f"[搜索] {e} 失败：{str(ex)[:60]}")
             continue
         if not res:

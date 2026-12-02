@@ -146,6 +146,33 @@ def cmd_search(args):
     st.close()
 
 
+def cmd_harvest(args):
+    from . import browse
+    from .harvest import harvest
+    from .store import Store
+    if args.searx:
+        browse.SEARX_URL = args.searx
+    st = Store(args.store)
+    reps = []
+    try:
+        for t in args.topic:
+            reps.append(harvest(st, t, target=args.target, max_pages=args.max_pages, minutes=args.minutes,
+                                engines=args.engine, per_site=args.per_site, follow=args.follow, wiki=args.wiki,
+                                threads=args.threads, delay=args.delay, respect_robots=not args.ignore_robots,
+                                strict=args.strict_robots))
+    finally:
+        st.close()
+    print(f"[E-IO] 大量抓取合计：新存 {sum(r['new'] for r in reps)} 句，打开 {sum(r['pages'] for r in reps)} 页，"
+          f"来自 {sum(r['sites'] for r in reps)} 个网站（按主题分别计）")
+    if args.train:
+        print("[E-IO] 接着训练：")
+        cmd_quick(argparse.Namespace(data="", math=False, roots=None, store=args.store, out=args.run,
+                                     generations=args.generations, gen_epochs=args.gen_epochs, cpu=args.cpu,
+                                     corpus="", no_neuro=False, mb=400, ram_mb=args.ram_mb, no_probe=False,
+                                     max_files=0, harvest=None, _topics=args.topic))
+    return reps
+
+
 def reason(topic, queries=None, must=None, n=10, variants=24, run="runs/eio", store_path=DEF_STORE,
            train_first=True, quick_gens=8, quick_epochs=10, data="data/train.jsonl", open_pages=5, log=print):
     """看别人怎么说 → 自己拼 → 自己篡改（可加别的字）→ 和原句配比 → 找原因 → 记成规律。"""
@@ -364,20 +391,27 @@ def cmd_quick(args):
     from .store import Store
     from .trainer import train
     print("===== E-IO 一键训练 =====")
-    data = args.data if os.path.exists(args.data) else None
+    data = args.data if args.data and os.path.exists(args.data) else None
     if args.math and not data:
         from .mathdata import write
         write("data_math", 600, 0)
         data = os.path.join("data_math", "train.jsonl")
         print(f"[1/4] 生成数学题库 {data}")
+    topics = list(getattr(args, "_topics", None) or [])
+    if getattr(args, "harvest", None):
+        from .harvest import harvest
+        st = Store(args.store)
+        for t in args.harvest:
+            print(f"[1/4] 自己上网大量抓「{t}」（维基以外，聚合搜索）")
+            harvest(st, t, target=800, max_pages=80, minutes=10)
+        topics = st.topics()
+        st.close()
     if args.roots:
         st = Store(args.store)
         print(f"[1/4] 本地爬虫：把 {'、'.join(args.roots)} 编进知识库（只读新文件和改过的文件）")
         LocalCrawler(st, args.roots, max_files=args.max_files).index()
         topics = st.topics()
         st.close()
-    else:
-        topics = []
     if not data and not topics:
         print("[E-IO] 没有资料：把放 .txt/.md/.docx 等文件的文件夹拖到 E-IO.exe 上，或运行 E-IO quick --roots 文件夹")
         return
@@ -639,14 +673,38 @@ def build_parser():
     s = sub.add_parser("search", help="轻量搜索浏览器：用本机网络搜索 → 打开结果页 → 存硬盘")
     s.add_argument("query", nargs="+", help="要搜的词，可以多个，如 \"Claude 评价\"")
     s.add_argument("-t", "--topic", required=True, help="存进知识库的哪个类型")
-    s.add_argument("--engine", default="all", choices=["all", "bing", "ddg", "wiki"], help="all = 聚合搜索（Bing 首选）")
-    s.add_argument("--strict-robots", action="store_true", help="严格遵守 robots.txt（跳过 Bing）")
+    s.add_argument("--engine", default="all", choices=["all", "bing", "360", "ddg", "sogou", "baidu", "searx", "wiki"],
+                   help="all = 聚合搜索（Bing、360、DuckDuckGo、搜狗、百度轮流打头）")
+    s.add_argument("--strict-robots", action="store_true", help="严格遵守 robots.txt（跳过 Bing / 360 / 搜狗 / 百度）")
     s.add_argument("--results", type=int, default=10, help="每次搜索取几条结果")
     s.add_argument("--open", type=int, default=5, help="每次搜索打开几个结果页")
     s.add_argument("--delay", type=float, default=1.0)
     s.add_argument("--ignore-robots", action="store_true")
     s.add_argument("--store", default=DEF_STORE)
     s.set_defaults(func=cmd_search)
+
+    s = sub.add_parser("harvest", help="自己大量抓资料（维基以外）：多角度聚合搜索 → 打开很多网站 → 顺链接走一层 → 过滤乱码 → 存硬盘")
+    s.add_argument("-t", "--topic", action="append", required=True, help="主题，可多次：-t 台风 -t 光合作用")
+    s.add_argument("--target", type=int, default=1500, help="每个主题新存多少句就停（默认 1500）")
+    s.add_argument("--max-pages", type=int, default=150, help="每个主题最多打开几页")
+    s.add_argument("--minutes", type=float, default=20, help="每个主题最多抓几分钟")
+    s.add_argument("--per-site", type=int, default=6, help="同一个网站最多开几页（让来源分散）")
+    s.add_argument("--follow", type=int, default=1, help="顺着站内链接再走几层（0 = 不走）")
+    s.add_argument("--wiki", action="store_true", help="也打开维基百科（默认不开，维基另有专门抓取）")
+    s.add_argument("--threads", type=int, default=6, help="同时开几个网页")
+    s.add_argument("--delay", type=float, default=1.0, help="同一网站两次访问至少隔几秒")
+    s.add_argument("--engine", default="all", choices=["all", "bing", "360", "ddg", "sogou", "baidu", "searx", "wiki"])
+    s.add_argument("--searx", help="自己搭的 SearXNG 地址（本身就是聚合搜索），如 http://127.0.0.1:8888")
+    s.add_argument("--strict-robots", action="store_true", help="跳过 robots.txt 不允许程序搜索的引擎（Bing / 360 / 搜狗 / 百度）")
+    s.add_argument("--ignore-robots", action="store_true", help="打开网页时不看 robots.txt（不建议）")
+    s.add_argument("--store", default=DEF_STORE)
+    s.add_argument("--train", action="store_true", help="抓完接着训练（接着上次）+ 神经元 + 测试")
+    s.add_argument("--run", default="models/PO-1max")
+    s.add_argument("--generations", type=int, default=6)
+    s.add_argument("--gen-epochs", type=int, default=8)
+    s.add_argument("--cpu", type=float, default=0.75)
+    s.add_argument("--ram-mb", type=float, default=256)
+    s.set_defaults(func=cmd_harvest)
 
     s = sub.add_parser("reason", help="推理：看别人怎么说 → 自己拼 → 篡改 → 和原句配比 → 找出意思为什么变了")
     s.add_argument("-t", "--topic", required=True, help="知识库类型，如 Claude评价")
@@ -705,6 +763,7 @@ def build_parser():
 
     s = sub.add_parser("quick", help="一键训练：资料文件夹 → 知识库 → 训练（自动接着上次）→ 测试")
     s.add_argument("--roots", action="append", help="资料文件夹（可多次）；也可以把文件夹直接拖到 E-IO.exe 上")
+    s.add_argument("--harvest", action="append", help="训练前自己上网大量抓这个主题（维基以外，可多次）")
     s.add_argument("--out", default=os.path.join("models", "PO-1max"))
     s.add_argument("--generations", type=int, default=20)
     s.add_argument("--gen-epochs", type=int, default=8)

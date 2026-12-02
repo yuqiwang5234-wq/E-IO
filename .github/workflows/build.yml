@@ -42,6 +42,8 @@ jobs:
           ./E-IO store --add 视角 "AI的价值在于帮助人类提高效率。" "AI的价值观要和人类一致。" "人们讨论AI的价值和意义。" "AI未来可能带来失控风险。" "风险在于将来可能造成损失。" "AI的风险可能威胁人类的价值。"
           ./E-IO aspects -t 视角
           ./E-IO teacher --help
+          ./E-IO harvest --help
+          ./E-IO harvest -t 台风 --store ci_h.db --target 50 --max-pages 3 --minutes 1 || echo "harvest network skipped"
           cp -r ../models/PO-1max runs_po1 && ./E-IO params --run runs_po1
           ./E-IO think "25减13等于多少" --run runs_po1
           ./E-IO probe --run runs_po1 --no-web
