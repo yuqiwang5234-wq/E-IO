@@ -11,7 +11,14 @@ def count(run_dir):
         z = np.load(f)
         C, V = z["theta"].shape
         cap = C * V + 2 * V * V + 2 * C               # theta + W + T + baseline/adv_var
-        used = int(np.count_nonzero(z["theta"])) + len(z["W_v"]) + len(z["T_v"]) + 2 * C
+        if "disk" in z.files:          # 硬盘模式：联想表在 <名字>.rows.db
+            from .rowstore import RowMatrix
+            rp = os.path.join(os.path.dirname(f), bytes(z["disk"]).decode("utf-8"))
+            nw = RowMatrix(rp, "W", V).nnz()[0]
+            nt = RowMatrix(rp, "T", V).nnz()[0]
+        else:
+            nw, nt = len(z["W_v"]), len(z["T_v"])
+        used = int(np.count_nonzero(z["theta"])) + nw + nt + 2 * C
         rows.append(dict(agent=os.path.basename(f)[:-4], vocab=V, categories=C, capacity=cap, trained=used,
                          share=round(used / cap, 4)))
         tot_cap += cap

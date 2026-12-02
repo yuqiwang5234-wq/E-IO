@@ -23,6 +23,7 @@ from .agent import Agent, BOS_ID, EOS_ID
 from .judge import Readability, make_judge
 from .mutate import mutate
 from .guard import Auditor, hack_flags
+from .rowstore import PhraseDisk, PhraseIndex
 from .text import BOS, EOS, join, units
 
 _CLAUSE_SPLIT = re.compile(r"[，,。；;！!？?\n：:]")
@@ -35,6 +36,7 @@ DEFAULTS = dict(
     free=False, wild=0.0, wild_k=30, mutate=0.0, keep_mutations=False,
     focus=None, workers=0, cpu=1.0, max_vocab=3000, max_items=400, max_docs=3000, select=True, pool_cap=300,
     guard=True, holdout=0.12, hack_penalty=0.5, reason_mid=True, mature=0.0, tools=(), save_every=5,
+    disk=True, ram_mb=256,
 )
 
 
@@ -210,6 +212,13 @@ class World:
     def text(self, seq):
         return join(self.vocab[i] for i in seq)
 
+    def to_disk(self, run_dir):
+        """词组表搬到硬盘：内存里只留最近用过的词组。"""
+        if isinstance(self.vocab, PhraseDisk):
+            return
+        self.vocab = PhraseDisk.write(os.path.join(run_dir, "phrases.db"), self.vocab)
+        self.idx = PhraseIndex(self.vocab)
+
     def save(self, run_dir):
         with open(os.path.join(run_dir, "world.pkl"), "wb") as f:
             pickle.dump(self, f)
@@ -217,7 +226,11 @@ class World:
     @staticmethod
     def load(run_dir):
         with open(os.path.join(run_dir, "world.pkl"), "rb") as f:
-            return pickle.load(f).prepare()
+            w = pickle.load(f)
+        if isinstance(w.vocab, PhraseDisk):
+            w.vocab.relocate(run_dir)        # 模型文件夹搬过地方也能找到词组表
+            w.idx = PhraseIndex(w.vocab)
+        return w.prepare()
 
 
 # ---------------- 一道题 ----------------
@@ -262,6 +275,7 @@ def episode(w, a, it, cfg, own_c, other_c, mut_cap):
     if cfg["wild"] > 0 and a.rng.random() < cfg["wild"] and len(w.all_ids):  # 不限制：混入随机信息
         extra = a.rng.choice(w.all_ids, size=min(cfg["wild_k"], len(w.all_ids)), replace=False)
         pool = np.unique(np.concatenate([pool, extra]))
+    a.prefetch(pid, np.concatenate([[BOS_ID], pool]))   # CPU 先把这道题要用的联想从硬盘调进内存
     seq, trace = a.generate(ci, pid, pool, cfg["max_len"])
     base_units = [w.vocab[i] for i in seq]
 
@@ -320,7 +334,7 @@ def _work(job):
         _WORLD_CACHE.clear()
         _WORLD_CACHE[key] = World.load(run_dir)        # CPU 从硬盘读知识库
     w = _WORLD_CACHE[key]
-    a = Agent.load(os.path.join(run_dir, "agents", f"{name}.npz"))
+    a = Agent.load(os.path.join(run_dir, "agents", f"{name}.npz"), ram_mb=cfg.get("ram_mb", 256) / max(1, cfg["agents"]))
     a.temp = float(np.clip(a.temp * (1.05 if gap > 0.1 else 0.99), 0.6, 1.5))  # 落后就多探索
     mut_cap = 0.9 if cfg["free"] else 0.3
     j = w.judge
@@ -354,7 +368,8 @@ def _work(job):
         n = max(s["n"], 1)
         per_epoch.append({k: (s[k] / n if k != "n" else s[k]) for k in s})
     a.save(os.path.join(run_dir, "agents", f"{name}.npz"))  # 写回硬盘
-    return dict(name=name, epochs=per_epoch, best=new_best, succ=succ[-80:], events=events,
+    a.close()
+    return dict(name=name, epochs=per_epoch, best=new_best, succ=succ[-80:], events=events, ram=a.ram_stats(),
                 mut=a.mut, mut_gain=a.mut_gain, temp=a.temp, lineage=a.lineage)
 
 
@@ -377,26 +392,38 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
         with open(meta_p, encoding="utf-8") as f:
             old = json.load(f)
         ow = World.load(out_dir)
-        w = World(docs, [i["prompt"] for i in items], cfg, ow.vocab, ow.categories)
+        w = World(docs, [i["prompt"] for i in items], cfg, list(ow.vocab), ow.categories)
+        if isinstance(ow.vocab, PhraseDisk):
+            ow.vocab.close()
         cfg_keep = {k: old["cfg"][k] for k in ("chunk", "jieba") if k in old["cfg"]}
         cfg.update(cfg_keep)
     else:
         w = World(docs, [i["prompt"] for i in items], cfg)
     w.cfg = cfg
-    w.save(out_dir)
     V, C = len(w.vocab), len(w.categories)
+    if cfg["disk"]:
+        w.to_disk(out_dir)
+    w.save(out_dir)
     names = [f"E-IO-{chr(65 + i)}" for i in range(cfg["agents"])]
     for i, n in enumerate(names):
         p = os.path.join(out_dir, "agents", f"{n}.npz")
+        rp = os.path.join(out_dir, "agents", f"{n}.rows.db")
         if old and os.path.exists(p):
-            a = Agent.load(p)
+            a = Agent.load(p, disk=cfg["disk"])     # 旧的整块模型会自动搬到硬盘
             a.grow(V, C)
             if cfg["mutate"] and a.mut == 0:
                 a.mut = cfg["mutate"]
         else:
-            a = Agent(n, V, C, seed=cfg["seed"] + i, temperature=0.8 + 0.25 * i, lr=cfg["lr"], mut=cfg["mutate"])
+            from .rowstore import close_all
+            close_all(rp)
+            for suf in ("", "-wal", "-shm", "-journal"):
+                if os.path.exists(rp + suf):
+                    os.remove(rp + suf)
+            a = Agent(n, V, C, seed=cfg["seed"] + i, temperature=0.8 + 0.25 * i, lr=cfg["lr"], mut=cfg["mutate"],
+                      disk=rp if cfg["disk"] else None)
         w.clause_prior(a, cfg["clause_bonus"])
         a.save(p)
+        a.close()
     workers = cfg["workers"] or max(1, min(len(names), int(round((os.cpu_count() or 1) * cfg["cpu"]))))
     best = {b["id"]: b for b in (old or {}).get("best", []) if "seq" in b}
     item_info = {}
@@ -493,6 +520,8 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
             if auditor:   # 隐藏考官考一遍，看谁在骗评审
                 ags = {n: Agent.load(os.path.join(out_dir, "agents", f"{n}.npz")) for n in names}
                 exam = auditor.exam(w, ags)
+                for a_ in ags.values():
+                    a_.close()
                 parts.append("考官 " + " ".join(f"{n[-1]}{exam[n]['audit']:.2f}" for n in names))
                 for n in names:
                     row[f"{n}_audit"] = round(exam[n]["audit"], 3)
@@ -502,6 +531,13 @@ def train(data_path=None, corpus_dir=None, out_dir="runs/eio", store_path=None, 
             if n_ev:
                 msg += f" | 篡改 {n_ev} 次，{n_up / n_ev:.0%} 变好"
             log(msg)
+            rams = [r.get("ram") for r in results if r.get("ram", {}).get("mode") == "硬盘+缓存"]
+            if rams:
+                ld = sum(x["W"]["load"] + x["T"]["load"] for x in rams)
+                ht = sum(x["W"]["hit"] + x["T"]["hit"] for x in rams)
+                log(f"         ↳ 词组联想在硬盘：每个智能体内存缓存 {max(x['cache_mb'] for x in rams):.1f}MB，"
+                    f"本代从硬盘调入 {ld} 行，内存命中 {ht / max(1, ht + ld):.0%}")
+                row["ram_cache_mb"] = max(x["cache_mb"] for x in rams)
             for n in exam:
                 ev = auditor.check(n, exam[n], out_dir, gen, log=log)
                 if ev:

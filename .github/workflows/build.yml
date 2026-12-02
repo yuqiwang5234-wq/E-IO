@@ -29,6 +29,8 @@ jobs:
           ./E-IO init
           ./E-IO train --generations 3 --gen-epochs 3
           ./E-IO train --generations 2 --gen-epochs 2 --free --keep-mutations --out runs/free
+          ./E-IO train --generations 1 --gen-epochs 2 --in-ram --out runs/ram
+          ./E-IO train --generations 1 --gen-epochs 2 --resume --out runs/ram --ram-mb 8
           ./E-IO report --limit 3
           ./E-IO mutations --run runs/free --limit 2
           mkdir -p notes/typhoon

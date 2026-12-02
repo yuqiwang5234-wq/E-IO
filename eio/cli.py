@@ -57,7 +57,8 @@ def _train_kwargs(args):
                 mutate=args.mutate, keep_mutations=args.keep_mutations, workers=args.workers,
                 cpu=args.cpu, max_vocab=args.max_vocab, max_items=args.max_items,
                 select=not args.no_select, guard=not args.no_guard, reason_mid=not args.no_reason,
-                mature=args.mature, tools=tuple(args.tools) if args.tools else None, save_every=args.save_every)
+                mature=args.mature, tools=tuple(args.tools) if args.tools else None, save_every=args.save_every,
+                disk=not getattr(args, "in_ram", False), ram_mb=getattr(args, "ram_mb", None))
 
 
 def cmd_train(args):
@@ -72,7 +73,7 @@ def cmd_train(args):
         store = args.store
     train(data, args.corpus, args.out, store_path=store, topics=args.topic or None, resume=args.resume,
           **_train_kwargs(args))
-    print(f"[E-IO] 已保存到 {args.out}/（world.pkl, agents/*.npz, meta.json, history.csv, mutations.jsonl）")
+    print(f"[E-IO] 已保存到 {args.out}/（world.pkl, agents/*.npz + *.rows.db, phrases.db, meta.json, history.csv, mutations.jsonl）")
 
 
 def _fill_all(args, data):
@@ -385,7 +386,7 @@ def cmd_quick(args):
     train(data, args.corpus if data and os.path.isdir(args.corpus) else None, args.out,
           store_path=args.store if topics else None, resume=resume,
           generations=args.generations, gen_epochs=args.gen_epochs, cpu=args.cpu,
-          tools=("math",) if args.math else None, save_every=5)
+          tools=("math",) if args.math else None, save_every=5, ram_mb=args.ram_mb)
     if not args.no_neuro and topics:
         print("[2b] 内存神经元：从硬盘知识学调用 / 拼接 / 评估")
         try:
@@ -542,7 +543,9 @@ def _add_train_args(s):
     s.add_argument("--keep-mutations", action="store_true", help="篡改后更好的句子写回硬盘知识库")
     s.add_argument("--workers", type=int, default=None, help="CPU 进程数（默认按 --cpu 自动）")
     s.add_argument("--cpu", type=float, default=None, help="给 AI 用多少比例的 CPU 核心（默认 1.0 = 全部）")
-    s.add_argument("--max-vocab", type=int, default=None, help="词组上限（默认 3000，越大越吃内存）")
+    s.add_argument("--max-vocab", type=int, default=None, help="词组上限（默认 3000；硬盘模式下越大只多占硬盘）")
+    s.add_argument("--ram-mb", type=float, default=None, help="词组联想在内存里最多缓存多少 MB（所有智能体合计，默认 256）")
+    s.add_argument("--in-ram", action="store_true", help="旧方式：词组和联想表整块放内存")
     s.add_argument("--max-items", type=int, default=None, help="每代最多练多少道题（默认 400）")
     s.add_argument("--no-select", action="store_true", help="关闭淘汰 / 变异后代")
     s.add_argument("--judge", choices=["ngram", "embed"], default=None)
@@ -714,6 +717,7 @@ def build_parser():
     s.add_argument("--no-probe", action="store_true")
     s.add_argument("--no-neuro", action="store_true", help="不练内存神经元")
     s.add_argument("--mb", type=int, default=400, help="内存神经元大小（MB）")
+    s.add_argument("--ram-mb", type=float, default=256, help="词组联想在内存里最多缓存多少 MB")
     s.set_defaults(func=cmd_quick)
 
     s = sub.add_parser("probe", help="严格测试：实体区分 / 逻辑关系 / 数学知识组织 + 回归样本复测（逐环节打分）")

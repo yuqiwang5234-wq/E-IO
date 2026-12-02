@@ -111,8 +111,15 @@ class Auditor:
         cur = os.path.join(out_dir, "agents", f"{name}.npz")
         best = os.path.join(best_dir, f"{name}.npz")
         best_audit = max(x[2] for x in h)
+        def cp(a, b):
+            shutil.copyfile(a, b)
+            ra, rb = a[:-4] + ".rows.db", b[:-4] + ".rows.db"
+            if os.path.exists(ra):       # 硬盘模式：联想表也一起存档 / 回滚
+                from .rowstore import copy_rows_file
+                copy_rows_file(ra, rb)
+
         if r["audit"] >= best_audit - 1e-9:
-            shutil.copyfile(cur, best)   # 隐藏考官分最高时存档
+            cp(cur, best)   # 隐藏考官分最高时存档
             return None
         reason = None
         if len(h) >= 4:   # 前几代输出本来就差，不算作弊；看趋势
@@ -126,7 +133,7 @@ class Auditor:
         if not reason:
             return None
         if os.path.exists(best):
-            shutil.copyfile(best, cur)
+            cp(best, cur)
         log(f"         ⚠ 防骗评审：{name} {reason} → 判定为在骗评审，回滚到隐藏考官分最高（{best_audit:.2f}）的存档，作弊扣分加重")
         return dict(gen=gen, agent=name, reason=reason, rolled_back_to=round(best_audit, 3),
                     examples=r["examples"])

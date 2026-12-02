@@ -67,10 +67,24 @@ class Meaning:
         tot = M.sum() + 1e-9
         r = M.sum(1, keepdims=True) + 1e-9
         c = M.sum(0, keepdims=True) + 1e-9
-        P = np.maximum(np.log(M * tot / (r @ c) + 1e-9), 0)
+        M *= tot                      # 原地算 PPMI，少占内存
+        M /= r
+        M /= c
+        M += 1e-9
+        np.log(M, out=M)
+        np.maximum(M, 0, out=M)
+        P = M
         k = min(dim, V - 1) if V > 2 else 1
         try:
-            U, S, _ = np.linalg.svd(P, full_matrices=False)
+            # 只要前 k 维：随机投影求近似 SVD（v0.10，内存从 ~500MB 降到几十 MB）
+            rng = np.random.default_rng(0)
+            Y = P @ rng.standard_normal((V, min(V, k + 16))).astype(np.float32)
+            for _ in range(3):
+                Y, _ = np.linalg.qr(Y)
+                Y = P @ (P.T @ Y)
+            Q, _ = np.linalg.qr(Y)
+            Ub, S, _ = np.linalg.svd(Q.T @ P, full_matrices=False)
+            U = Q @ Ub
             E = U[:, :k] * np.sqrt(S[:k])
         except Exception:
             E = np.random.default_rng(0).normal(size=(V, k)).astype(np.float32)
