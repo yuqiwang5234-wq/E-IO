@@ -112,18 +112,28 @@ class NeuroCore:
     def params(self):
         return self.D * self.H + 3 * self.H * self.H
 
-    def feats(self, text):
-        f = self._fc.get(text)
+    MODES = {}           # 试过句尾/句头单独编码：训练命中 79% 但考试掉到 43%（背句子），关掉
+    FROZEN = {"B"}   # 拼接：上一句看"句尾"，候选看"句头"（接得上主要看交界处）
+
+    def feats(self, text, mode=None):
+        key = (text, mode)
+        f = self._fc.get(key)
         if f is None:
             t = re.sub(r"\s+", "", text)[:200]
             s = {t[i:i + n] for n in (1, 2, 3) for i in range(len(t) - n + 1)}
+            if mode == "tail":     # 句尾 8 个字单独编码（带标记，和普通字组用不同的神经元）
+                e = t[-8:]
+                s |= {"尾\x00" + e[i:i + n] for n in (1, 2) for i in range(len(e) - n + 1)}
+            elif mode == "head":
+                e = t[:8]
+                s |= {"头\x00" + e[i:i + n] for n in (1, 2) for i in range(len(e) - n + 1)}
             f = np.fromiter((zlib.crc32(g.encode("utf-8")) % self.D for g in s), np.int64, len(s))
             if len(self._fc) < 200000:
-                self._fc[text] = f
+                self._fc[key] = f
         return f
 
-    def enc(self, text):
-        f = self.feats(text)
+    def enc(self, text, mode=None):
+        f = self.feats(text, mode)
         if self.drop and len(f) > 4:      # 训练时随机丢掉一部分特征，逼神经元学规律而不是背句子
             f = f[np.random.random(len(f)) > self.drop]
         if len(f) == 0:
@@ -134,22 +144,25 @@ class NeuroCore:
     def score(self, head, a, cands, base=None):
         """神经元分 + 学到的权重 × 字面分（base 不给就自动算二字相似度）"""
         M = getattr(self, head)
-        _, ha, _ = self.enc(a)
-        hs = np.stack([self.enc(c)[1] for c in cands])
+        ma, mc = self.MODES.get(head, (None, None))
+        _, ha, _ = self.enc(a, ma)
+        hs = np.stack([self.enc(c, mc)[1] for c in cands])
         if base is None:
             base = [_bigram_cos(a, c) for c in cands]
         return self.mix[head] * (hs @ (M.T @ ha)) + self.wb[head] * np.asarray(base, np.float32)
 
     def neuro_only(self, head, a, cands):
         M = getattr(self, head)
-        _, ha, _ = self.enc(a)
-        return np.stack([self.enc(c)[1] for c in cands]) @ (M.T @ ha)
+        ma, mc = self.MODES.get(head, (None, None))
+        _, ha, _ = self.enc(a, ma)
+        return np.stack([self.enc(c, mc)[1] for c in cands]) @ (M.T @ ha)
 
     # 一步对比学习：a 对 cands（cands[0] 是正例）
     def step(self, head, a, cands, lr=0.05):
         M = getattr(self, head)
-        fa, ha, sa = self.enc(a)
-        encs = [self.enc(c) for c in cands]
+        ma, mc = self.MODES.get(head, (None, None))
+        fa, ha, sa = self.enc(a, ma)
+        encs = [self.enc(c, mc) for c in cands]
         hs = np.stack([e[1] for e in encs])
         Mh = M.T @ ha                          # (H,)
         base = np.asarray([_bigram_cos(a, c) for c in cands], np.float32)
@@ -165,9 +178,10 @@ class NeuroCore:
         ghs = np.outer(g, Mh)
         M -= lr * gM
         self.wb[head] -= lr * float(g @ base)
-        self._back(fa, ha, sa, gha, lr)
-        for (fc, hc, scc), gh in zip(encs, ghs):
-            self._back(fc, hc, scc, gh, lr)
+        if head not in self.FROZEN:     # 拼接只练交界矩阵 B，不动共享的输入神经元（否则会背句子、还拖累调用）
+            self._back(fa, ha, sa, gha, lr)
+            for (fc, hc, scc), gh in zip(encs, ghs):
+                self._back(fc, hc, scc, gh, lr)
         return float(loss), int(np.argmax(s) == 0)
 
     def _back(self, f, h, sc, gh, lr):
@@ -232,15 +246,18 @@ def _query_of(text, rng):
 
 
 def build_tasks(dk, rng, holdout=0.15, max_sent=20000):
-    rows = dk.db.execute("SELECT id, doc_id, topic, text FROM sentences WHERE length(text) >= 8 ORDER BY id LIMIT ?",
-                         (max_sent,)).fetchall()
+    rows = dk.db.execute("SELECT id, doc_id, topic, text FROM sentences WHERE length(text) >= 8 AND source!='mutation' "
+                         "ORDER BY id LIMIT ?", (max_sent,)).fetchall()
+    snip_docs = {d for (d,) in dk.db.execute("SELECT id FROM docs WHERE url LIKE 'search:%'")}
     ids = [r[0] for r in rows]
     test_ids = set(rng.sample(ids, int(len(ids) * holdout))) if ids else set()
     by_doc, by_topic = {}, {}
     for r in rows:
         by_doc.setdefault(r[1], []).append(r)
         by_topic.setdefault(r[2], []).append(r)
-    pairs = [(a, b) for d in by_doc.values() for a, b in zip(d, d[1:])]
+    # 相邻句对：同一篇文章里前后挨着的句子。搜索摘要拼成的"文章"不算（前后两条来自不同网页，接不上）
+    pairs = [(a, b) for doc, d in by_doc.items() if doc is not None and doc not in snip_docs
+             for a, b in zip(d, d[1:]) if b[0] - a[0] == 1]
     return rows, test_ids, pairs, by_topic
 
 
@@ -271,15 +288,29 @@ def train(store, out, mb=400, H=256, epochs=4, K=12, lr=0.05, seed=0, log=print,
     t0 = time.time()
     nc = NeuroCore.load(out) if os.path.exists(os.path.join(out, "neuro.npz")) else NeuroCore(mb=mb, H=H, seed=seed)
     log(f"[神经元] 内存 {nc.mb}MB：输入神经元 {nc.D:,} × 隐藏 {nc.H} + 调用/拼接/评估 3×{nc.H}²，共 {nc.params:,} 个参数")
-    log(f"[神经元] 硬盘知识 {dk.count()} 句；训练句 {len(rows) - len(test_ids)}，留作考试 {len(test_ids)}")
+    log(f"[神经元] 硬盘知识 {dk.count()} 句；训练句 {len(rows) - len(test_ids)}，留作考试 {len(test_ids)}；相邻句对 {len(pairs)}")
     train_rows = [r for r in rows if r[0] not in test_ids]
     nc.drop = 0.3
     train_pairs = [p for p in pairs if p[0][0] not in test_ids and p[1][0] not in test_ids]
     topics = list(by_topic)
     for ep in range(1, epochs + 1):
         rng.shuffle(train_rows)
+        rng.shuffle(train_pairs)
         L = {h: [0, 0, 0] for h in "ABV"}
+        per = max(1, round(len(train_pairs) / max(1, len(train_rows)) * 2))   # 拼接和调用/评估交替练，时间上限也公平分
+
+        def splice_step(a, b):
+            pool = by_topic[a[2]]
+            same = [x[3] for x in rng.sample(pool, min(K + 2, len(pool))) if x[0] not in (a[0], b[0])]
+            l, acc = nc.step("B", a[3], [b[3]] + same[:K], lr * 0.4)
+            L["B"][0] += l; L["B"][1] += acc; L["B"][2] += 1
+
+        pi = 0
         for r in train_rows:
+            for _ in range(per):
+                if pi < len(train_pairs):
+                    splice_step(*train_pairs[pi])
+                    pi += 1
             sid, _, topic, text = r
             q = _query_of(text, rng)
             l, acc = nc.step("A", q, [text] + _hard_negs(dk, q, sid, K, rng, train_rows), lr)
@@ -291,13 +322,10 @@ def train(store, out, mb=400, H=256, epochs=4, K=12, lr=0.05, seed=0, log=print,
                 L["V"][0] += l; L["V"][1] += acc; L["V"][2] += 1
             if time_limit and time.time() - t0 > time_limit:
                 break
-        rng.shuffle(train_pairs)
-        for a, b in train_pairs:
-            same = [x[3] for x in rng.sample(by_topic[a[2]], min(K, len(by_topic[a[2]]))) if x[0] not in (a[0], b[0])]
-            l, acc = nc.step("B", a[3], [b[3]] + same[:K], lr)
-            L["B"][0] += l; L["B"][1] += acc; L["B"][2] += 1
+        for a, b in train_pairs[pi:]:
             if time_limit and time.time() - t0 > time_limit:
                 break
+            splice_step(a, b)
         msg = "，".join(f"{n} 损失 {v[0] / max(1, v[2]):.3f} 命中 {v[1] / max(1, v[2]):.0%}"
                        for n, v in zip(("调用", "拼接", "评估"), (L["A"], L["B"], L["V"])) if v[2])
         log(f"[神经元] 第 {ep}/{epochs} 轮（{time.time() - t0:.0f}s）：{msg}")
@@ -356,11 +384,12 @@ def exam(nc, dk, rows, test_ids, pairs, by_topic, seed=0, n=150):
     res["调用 top1"] = {k: round(v / max(1, len(test)), 3) for k, v in hit.items()}
     # 2) 拼接：留出的相邻句对，在同主题 10 句里挑真正的下一句
     tp = [p for p in pairs if p[0][0] in test_ids or p[1][0] in test_ids][:n]
-    hit = {"字面": 0, "字面+神经元": 0}
+    hit = {"字面": 0, "只用神经元": 0, "字面+神经元": 0}
     for a, b in tp:
         others = [x[3] for x in rng.sample(by_topic[a[2]], min(10, len(by_topic[a[2]]))) if x[0] not in (a[0], b[0])][:9]
         cands = [b[3]] + others
         hit["字面"] += int(np.argmax([_bigram_cos(a[3], c) for c in cands]) == 0)
+        hit["只用神经元"] += int(np.argmax(nc.neuro_only("B", a[3], cands)) == 0)
         hit["字面+神经元"] += int(np.argmax(nc.score("B", a[3], cands)) == 0)
     res["拼接 top1(10选1)"] = {k: round(v / max(1, len(tp)), 3) for k, v in hit.items()}
     res["拼接 随机水平"] = 0.1
